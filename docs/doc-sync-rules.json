@@ -8,9 +8,7 @@
     "docs/CURRENT_RUNTIME.md",
     "docs/LAZYCAT_NETWORK_REPORT.md",
     "docs/SECURITY.md",
-    "docs/governance/development-change-evidence.md",
     "docs/plans",
-    "docs/plans/template.md",
     "docs/doc-sync-rules.json",
     "scripts/README.md",
     "scripts/check_docs.py",
@@ -29,7 +27,6 @@
     "docs/index.md",
     "docs/README.md",
     "docs/quality.md",
-    "docs/governance/development-change-evidence.md",
     "docs/CURRENT_RUNTIME.md",
     "docs/LAZYCAT_NETWORK_REPORT.md",
     "docs/SECURITY.md",
@@ -39,7 +36,6 @@
     "docs/CONTAINER_PROXY_GUIDE.md",
     "docs/CLASH_VERGE_WEB_SMOKE_CHECKLIST.md",
     "docs/planning/2026-03-12-clash-post-deploy-network-incident.md",
-    "docs/plans/template.md",
     "scripts/README.md"
   ],
   "entrypoint_links": [
@@ -51,9 +47,7 @@
         "scripts/README.md",
         "docs/CURRENT_RUNTIME.md",
         "docs/LAZYCAT_NETWORK_REPORT.md",
-        "docs/SECURITY.md",
-        "docs/governance/development-change-evidence.md",
-        "docs/plans"
+        "docs/SECURITY.md"
       ]
     },
     {
@@ -66,8 +60,6 @@
         "CONTAINER_PROXY_GUIDE.md",
         "LAZYCAT_NETWORK_REPORT.md",
         "SECURITY.md",
-        "governance/development-change-evidence.md",
-        "plans/template.md",
         "doc-sync-rules.json",
         "../.woodpecker/woodpecker-harness.yaml"
       ]

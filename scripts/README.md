@@ -6,20 +6,14 @@
 
 | 命令 | 覆盖范围 |
 | --- | --- |
-| `bash scripts/test.sh` | shell/Python 语法和微服 API 单元测试 |
+| `bash scripts/test.sh` | API、核心更新器、宿主机部署和恢复等本地测试 |
 | `python3 -B scripts/test_live_mirror_restore.py` | 重启恢复：Verge API 写出的 live 镜像被 bootstrap 校验接受、generation 不符或篡改时拒绝、节点选择恢复 |
 | `python3 -B scripts/test_pinned_proxy_contract.py` | 固定节点入口：unit 端口与 bridge、API 端口校验、部署回滚清单、旧 generation 兼容 |
 | `bash scripts/test_deploy_settings.sh` | host-native TUN/DNS 默认值、显式 opt-in 与非法值 fail-closed |
 | `bash scripts/lint.sh` | shell 语法和 Python 编译检查 |
 | `python3 -I -B scripts/check_docs.py --all` | 文档入口、必需路径和本地链接 |
-| `npm exec --yes --package=pnpm@11.3.0 -- pnpm --dir src/mihomo-dashboard-app test:unit` | dashboard 单元测试 |
-| `npm exec --yes --package=pnpm@11.3.0 -- pnpm --dir src/mihomo-dashboard-app typecheck` | dashboard TypeScript 类型检查 |
-| `npm exec --yes --package=pnpm@11.3.0 -- pnpm --dir src/mihomo-dashboard-app lint` | dashboard ESLint |
-| `npm exec --yes --package=pnpm@11.3.0 -- pnpm --dir src/mihomo-dashboard-app build` | dashboard 生产构建 |
 
-前端命令需要先执行同版本的 frozen install；本机缺少 Corepack 时使用
-`npm exec --yes --package=pnpm@11.3.0 -- pnpm <args>`。完整命令和 CI 对应关系见
-[../docs/quality.md](../docs/quality.md)。
+Dashboard 的锁定安装、测试、类型检查、lint 和构建见[质量指南](../docs/quality.md)。
 
 ## 当前默认路径
 
