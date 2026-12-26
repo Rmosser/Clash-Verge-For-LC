@@ -44,6 +44,21 @@ describe("lzcapp-fetch-proxy probe normalization", () => {
     }
   });
 
+  it("accepts a response at the byte limit and promptly returns 413 above it", async () => {
+    const server = createServer((_req, res) => res.end("12345678"));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const url = `http://localhost:${port}/`;
+      expect((await httpRequestFollowRedirects(url, 2000, 8)).statusCode).toBe(200);
+      const rejected = await httpRequestFollowRedirects(url, 2000, 7);
+      expect(rejected.statusCode).toBe(413);
+      expect(rejected.body.toString()).toBe("response too large\n");
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+    }
+  });
+
   it("classifies timeout signatures as TIMEOUT", () => {
     expect(normalizeProbeErrorCode("ETIMEDOUT timeout", 502)).toBe("TIMEOUT");
   });

@@ -43,6 +43,7 @@ const STATUS_LABEL_KEYS: Record<string, string> = {
   Yes: 'tests.statuses.test.yes',
   No: 'tests.statuses.test.no',
   Failed: 'tests.statuses.test.failed',
+  Risky: 'tests.statuses.test.risky',
   Completed: 'tests.statuses.test.completed',
   'Disallowed ISP': 'tests.statuses.test.disallowedIsp',
   'Originals Only': 'tests.statuses.test.originalsOnly',
@@ -213,12 +214,27 @@ const UnlockPage = () => {
     })()
   }, [getUnlockItems, loadResultsFromStorage, sortItemsByName])
 
-  const checkMediaUnlock = async () => {
-    const result = await probeRuntime<UnlockItem[]>({
+  const checkMediaUnlock = async (target?: string) => {
+    const result = await probeRuntime<{ items: UnlockItem[] }>({
       kind: 'unlock',
+      target,
       timeoutMs: 15000,
     })
-    return result.data ?? []
+    if (!Array.isArray(result.data?.items) || !result.data.items.length) {
+      throw new Error(result.message)
+    }
+    if (result.code !== 'OK') showNotice.error(result.message)
+    return result.data.items
+  }
+
+  const recordFailure = (name?: string) => {
+    const failed = unlockItems.map((item) =>
+      !name || item.name === name
+        ? { ...item, status: 'Failed', region: null, check_time: new Date().toISOString() }
+        : item,
+    )
+    setUnlockItems(failed)
+    saveResultsToStorage(failed, new Date().toLocaleString())
   }
 
   // 执行全部项目检测
@@ -236,6 +252,7 @@ const UnlockPage = () => {
       setIsCheckingAll(false)
     } catch (err: any) {
       setIsCheckingAll(false)
+      recordFailure()
       showNotice.error('tests.unlock.page.messages.detectionTimeout', err)
       console.error('Failed to check media unlock:', err)
     }
@@ -245,7 +262,7 @@ const UnlockPage = () => {
   const checkSingleMedia = useLockFn(async (name: string) => {
     try {
       setLoadingItems((prev) => [...prev, name])
-      const result = await checkMediaUnlock()
+      const result = await checkMediaUnlock(name)
       const dedupedResult = dedupeUnlockItems(result)
 
       const normalizedTargetName = normalizeUnlockName(name)
@@ -254,26 +271,26 @@ const UnlockPage = () => {
           normalizeUnlockName(item.name) === normalizedTargetName,
       )
 
-      if (targetItem) {
-        const updatedItems = sortItemsByName(
-          dedupeUnlockItems(
-            unlockItems.map((item: UnlockItem) =>
-              normalizeUnlockName(item.name) === normalizedTargetName
-                ? targetItem
-                : item,
-            ),
+      if (!targetItem) throw new Error(t('tests.statuses.test.failed'))
+      const updatedItems = sortItemsByName(
+        dedupeUnlockItems(
+          unlockItems.map((item: UnlockItem) =>
+            normalizeUnlockName(item.name) === normalizedTargetName
+              ? targetItem
+              : item,
           ),
-        )
+        ),
+      )
 
-        setUnlockItems(updatedItems)
-        const currentTime = new Date().toLocaleString()
+      setUnlockItems(updatedItems)
+      const currentTime = new Date().toLocaleString()
 
-        saveResultsToStorage(updatedItems, currentTime)
-      }
+      saveResultsToStorage(updatedItems, currentTime)
 
       setLoadingItems((prev) => prev.filter((item) => item !== name))
     } catch (err: any) {
       setLoadingItems((prev) => prev.filter((item) => item !== name))
+      recordFailure(name)
       showNotice.error(
         'tests.unlock.page.messages.detectionFailedWithName',
         { name },
@@ -288,7 +305,7 @@ const UnlockPage = () => {
     if (status === 'Pending') return 'default'
     if (status === 'Yes') return 'success'
     if (status === 'No') return 'error'
-    if (status === 'Soon') return 'warning'
+    if (status === 'Soon' || status === 'Risky') return 'warning'
     if (status.includes('Failed')) return 'error'
     if (status === 'Completed') return 'info'
     if (
@@ -315,7 +332,8 @@ const UnlockPage = () => {
   const getStatusBorderColor = (status: string) => {
     if (status === 'Yes') return theme.palette.success.main
     if (status === 'No') return theme.palette.error.main
-    if (status === 'Soon') return theme.palette.warning.main
+    if (status === 'Soon' || status === 'Risky')
+      return theme.palette.warning.main
     if (status.includes('Failed')) return theme.palette.error.main
     if (status === 'Completed') return theme.palette.info.main
     return theme.palette.divider

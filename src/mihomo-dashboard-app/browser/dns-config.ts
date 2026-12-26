@@ -1,3 +1,6 @@
+export const webDnsScope =
+  "LazyCat Web 的 DNS 配置由宿主机统一管理，所有订阅共用。";
+
 export type DnsValidationOutcome =
   | { status: "valid" | "busy" }
   | { status: "invalid"; kind: string; message: string }

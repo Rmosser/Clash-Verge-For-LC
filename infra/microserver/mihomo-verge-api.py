@@ -44,7 +44,7 @@ if MODULE_DIR not in sys.path:
 from mihomo_core_updater import DEFAULT_STABLE_TAG, upgrade_core
 
 
-APP_VERSION = os.environ.get("MIHOMO_VERGE_APP_VERSION", "2.5.8-webport.0")
+APP_VERSION = os.environ.get("MIHOMO_VERGE_APP_VERSION", "2.6.0-webport.0")
 BUILD_ID = os.environ.get("MIHOMO_VERGE_BUILD_ID", "")
 GIT_COMMIT = os.environ.get("MIHOMO_VERGE_GIT_COMMIT", "")
 PACKAGE_FINGERPRINT = os.environ.get("MIHOMO_VERGE_PACKAGE_FINGERPRINT", "")
@@ -53,7 +53,7 @@ APP_START = time.time()
 ENSURING_EMPTY_RUNTIME = False
 RUNTIME_CONTRACT_CACHE: dict[str, Any] | None = None
 PROFILE_MAX_BYTES = int(
-    os.environ.get("MIHOMO_VERGE_PROFILE_MAX_BYTES", str(12 * 1024 * 1024))
+    os.environ.get("MIHOMO_VERGE_PROFILE_MAX_BYTES", str(4 * 1024 * 1024))
 )
 PROFILE_MUTATION_LOCK = threading.Lock()
 
@@ -282,8 +282,8 @@ DEFAULT_VERGE_CONFIG = {
     "traffic_graph": True,
     "enable_memory_usage": True,
     "enable_group_icon": True,
-    "enable_tun_mode": True,
-    "enable_dns_settings": True,
+    "enable_tun_mode": False,
+    "enable_dns_settings": False,
     "enable_external_controller": True,
     "enable_system_proxy": False,
     "proxy_auto_config": False,
@@ -300,6 +300,7 @@ DEFAULT_UNLOCK_ITEMS = [
     {"name": "ChatGPT", "status": "Pending"},
     {"name": "Claude", "status": "Pending"},
     {"name": "Gemini", "status": "Pending"},
+    {"name": "Muse AI", "status": "Pending"},
     {"name": "Netflix", "status": "Pending"},
     {"name": "Disney+", "status": "Pending"},
     {"name": "Prime Video", "status": "Pending"},
@@ -320,6 +321,7 @@ UNLOCK_TEST_URLS = {
     "ChatGPT": "https://chat.openai.com/cdn-cgi/trace",
     "Claude": "https://claude.ai/",
     "Gemini": "https://gemini.google.com/",
+    "Muse AI": "https://muse.ai/",
     "Netflix": "https://www.netflix.com/title/80018499",
     "Disney+": "https://www.disneyplus.com/",
     "Prime Video": "https://www.primevideo.com/",
@@ -499,7 +501,7 @@ def now_ms() -> int:
 
 
 def iso_now() -> str:
-    return dt.datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def runtime_contract_candidate_paths() -> list[Path]:
@@ -2249,6 +2251,21 @@ def profile_path(uid: str) -> Path:
     return PROFILES_DIR / f"{uid}.yaml"
 
 
+def section_enabled(text: str, section: str) -> bool:
+    """Read the explicit flag in our generated mapping, ignoring nested enable keys."""
+    bounds = top_level_block_range(text, section)
+    if not bounds:
+        return False
+    body = text[bounds[0]:bounds[1]].splitlines()[1:]
+    fields = [line for line in body if line.strip() and not line.lstrip().startswith("#")]
+    if not fields:
+        return False
+    indent = len(fields[0]) - len(fields[0].lstrip())
+    if not indent:
+        return False
+    return extract_bool("\n".join(line[indent:] for line in fields), "enable") is True
+
+
 def detect_bootstrap_verge_config() -> dict[str, Any]:
     runtime_text = MIHOMO_CONFIG_PATH.read_text(encoding="utf-8") if MIHOMO_CONFIG_PATH.exists() else ""
     try:
@@ -2272,8 +2289,8 @@ def detect_bootstrap_verge_config() -> dict[str, Any]:
             "verge_http_enabled": bool(runtime.get("port") or extract_scalar(runtime_text, "port")),
             "verge_redir_enabled": bool(runtime.get("redir-port") or extract_scalar(runtime_text, "redir-port")),
             "verge_tproxy_enabled": bool(runtime.get("tproxy-port") or extract_scalar(runtime_text, "tproxy-port")),
-            "enable_tun_mode": extract_bool(runtime_text, "enable") if top_level_block_range(runtime_text, "tun") else True,
-            "enable_dns_settings": extract_bool(runtime_text, "enable") if top_level_block_range(runtime_text, "dns") else True,
+            "enable_tun_mode": section_enabled(runtime_text, "tun"),
+            "enable_dns_settings": section_enabled(runtime_text, "dns"),
         }
     )
     return detected
@@ -3276,6 +3293,125 @@ def merge_pinned_listeners(text: str, pinned: list[dict[str, Any]]) -> str:
     return text[:start] + merged + text[end:]
 
 
+RULES_PREFIX = "lzc-rules:"
+RULES_FIELD = "lzcRuleExtension"
+
+
+def profile_for_rules(profiles: dict[str, Any], index: str) -> dict[str, Any]:
+    # Virtual IDs are resolved only against a known profile, never as filenames.
+    for item in profiles["items"]:
+        if RULES_PREFIX + str(item["uid"]) == index:
+            return item
+    raise ValueError("找不到规则所属的配置文件")
+
+
+def checked_rule_extension(raw: Any) -> dict[str, list[str]]:
+    if not isinstance(raw, dict) or raw.keys() - {"prepend", "append", "delete"}:
+        raise ValueError("规则扩展仅支持 prepend、append 和 delete")
+    for values in raw.values():
+        if not isinstance(values, list) or any(
+            not isinstance(rule, str) or not rule.strip() or rule.splitlines() != [rule]
+            or "\x00" in rule for rule in values
+        ):
+            raise ValueError("规则列表必须由单行字符串组成")
+    return raw
+
+
+def merge_profile_rules(text: str, extension: dict[str, Any]) -> str:
+    """Overlay per-profile rule edits without writing to the downloaded YAML."""
+    extension = checked_rule_extension(extension)
+    if not any(extension.values()):
+        return text
+    bounds = top_level_block_range(text, "rules")
+    if bounds is None:
+        raise ValueError("活动配置缺少可编辑的 rules 列表")
+    start, end = bounds
+    raw = text[start:end].partition(":")[2]
+    header, _, body = raw.partition("\n")
+    head = header.split("#", 1)[0].strip()
+    # Keep scalar quoting intact. The original subscription is never rewritten.
+    prepend = extension.get("prepend", [])
+    append = extension.get("append", [])
+    removed = set(extension.get("delete", []))
+    if head.startswith("["):
+        value = split_yaml_flow(raw, "\0")[0].strip()
+        if not value.endswith("]"):
+            raise ValueError("rules 列表不完整")
+        originals = [entry for entry in split_yaml_flow(value[1:-1]) if entry]
+        indent = "  "
+    elif not head or head in ("null", "~"):
+        originals = []
+        indent = None
+        for line in body.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            match = re.fullmatch(r"( *)- +(.+)", line)
+            if not match or (indent is not None and indent != match[1]):
+                raise ValueError("规则扩展需要单行规则列表")
+            indent = match[1]
+            originals.append(match[2])
+        if indent is None:
+            indent = "  "
+    else:
+        raise ValueError("规则扩展需要显式 rules 列表")
+    merged = [json.dumps(rule, ensure_ascii=False) for rule in prepend]
+    for original in originals:
+        if removed:
+            scalar = split_yaml_flow(original, "\0")[0].strip()
+            if scalar.startswith(("*", "&", "!", "|", ">")):
+                raise ValueError("删除规则前请将 YAML 别名或多行规则展开")
+            value = json.loads(scalar) if scalar.startswith('"') else (
+                parse_yaml_scalar(scalar) if scalar.startswith("'") else scalar
+            )
+            if value in removed:
+                continue
+        merged.append(original)
+    merged.extend(json.dumps(rule, ensure_ascii=False) for rule in append)
+    block = "rules:\n" + "".join(f"{indent}- {rule}\n" for rule in merged) if merged else "rules: []\n"
+    return text[:start] + block + text[end:]
+
+
+def public_profile_patch(patch: dict[str, Any], original: dict[str, Any]) -> dict[str, Any]:
+    """Keep server-managed rules across Web metadata edits and list round trips."""
+    clean = copy.deepcopy(patch)
+    clean.pop(RULES_FIELD, None)
+    if RULES_FIELD in original:
+        clean[RULES_FIELD] = original[RULES_FIELD]
+    option = clean.get("option")
+    if isinstance(option, dict):
+        option.pop("rules", None)
+        stored = original.get("option") or {}
+        if "rules" in stored:
+            option["rules"] = stored["rules"]
+    return clean
+
+
+def save_profile_rules(args: dict[str, Any]) -> dict[str, Any]:
+    if not PROFILE_MUTATION_LOCK.acquire(blocking=False):
+        return {"status": "busy"}
+    try:
+        profiles = get_profiles_state()
+        updated = copy.deepcopy(profiles)
+        item = profile_for_rules(updated, str(args.get("index") or ""))
+        if args.get("requireActive") and profiles.get("current") != item["uid"]:
+            raise ValueError("活动配置已切换，请重新打开连接详情")
+        if item.get(RULES_FIELD, {}) != args.get("expected"):
+            raise ValueError("规则已变更，请重新载入后编辑")
+        item[RULES_FIELD] = checked_rule_extension(args.get("extension"))
+        save_profiles_state(updated)
+        try:
+            if profiles.get("current") == item["uid"]:
+                apply_current_profile()
+        except Exception:
+            save_profiles_state(profiles)
+            raise
+        return validation_valid()
+    except Exception as exc:
+        return validation_invalid(exc, fallback_code="PROFILE_APPLY_FAILED")
+    finally:
+        PROFILE_MUTATION_LOCK.release()
+
+
 def build_runtime_text(
     item: dict[str, Any] | None = None,
     base_text: str | None = None,
@@ -3290,6 +3426,9 @@ def build_runtime_text(
     overlay = copy.deepcopy(overlay_state) if overlay_state is not None else load_overlay()
     verge = copy.deepcopy(verge_state) if verge_state is not None else get_verge_config_state()
     text = base_text if base_text.endswith("\n") else base_text + "\n"
+
+    if item and RULES_FIELD in item:
+        text = merge_profile_rules(text, item[RULES_FIELD])
 
     for key in (
         "mode",
@@ -3344,14 +3483,14 @@ def build_runtime_text(
     )
 
     tun_overlay = overlay.get("tun") if isinstance(overlay.get("tun"), dict) else {}
-    tun_enabled = bool(verge.get("enable_tun_mode", True))
+    tun_enabled = bool(verge.get("enable_tun_mode", False))
     text = set_top_level_value(text, "tun", normalize_tun_config(tun_overlay, tun_enabled))
 
     raw_dns_state = dns_state if dns_state is not None else load_dns_state()
     effective_dns_state, _ = normalize_dns_state(raw_dns_state)
     dns_config = normalize_dns_config(
         effective_dns_state.get("dns") or {},
-        bool(verge.get("enable_dns_settings", True)),
+        bool(verge.get("enable_dns_settings", False)),
     )
     text = set_top_level_value(text, "dns", dns_config)
     hosts_config = copy.deepcopy(effective_dns_state.get("hosts") or {})
@@ -3686,7 +3825,7 @@ def patch_profile_record(uid: str, patch: dict[str, Any]) -> dict[str, Any]:
     profiles = get_profiles_state()
     for item in profiles.get("items") or []:
         if item.get("uid") == uid:
-            item.update(copy.deepcopy(patch))
+            item.update(public_profile_patch(patch, item))
             save_profiles_state(profiles)
             return item
     raise RuntimeError(f"profile not found: {uid}")
@@ -4265,12 +4404,28 @@ def current_region() -> str | None:
         return None
 
 
+def probe_muse(timeout: int) -> str:
+    request = urllib.request.Request(UNLOCK_TEST_URLS["Muse AI"], headers={
+        "User-Agent": f"clash-verge-webport/{APP_VERSION}",
+    })
+    try:
+        response = build_mihomo_proxy_opener().open(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        response = exc
+    with response:
+        body = response.read(256 * 1024)
+        if (urllib.parse.urlsplit(response.geturl()).hostname == "auth.muse.ai"
+                or response.headers.get("cf-mitigated") == "challenge"
+                or b"Sorry, something went wrong" in body or b"static.facebook.com/images/logos" in body):
+            return "Risky"
+        return "Yes" if 200 <= response.getcode() < 300 else "No"
+
+
 def check_unlock_status(
     targets: list[str] | None = None,
     *,
     timeout_seconds: int = 12,
 ) -> dict[str, Any]:
-    region = current_region()
     normalized_targets = (
         {item.strip().lower() for item in targets if item and item.strip()}
         if targets
@@ -4290,6 +4445,9 @@ def check_unlock_status(
             continue
         probe_items.append(item)
 
+    # A generic IP probe can use a different policy than Muse AI in rule mode.
+    region = current_region() if any(i["name"] != "Muse AI" for i in probe_items) else None
+
     def check_item(item: dict[str, Any]) -> dict[str, Any]:
         item_name = str(item["name"])
         url = UNLOCK_TEST_URLS.get(item["name"], "https://example.com/")
@@ -4297,18 +4455,22 @@ def check_unlock_status(
         probe_status = "failed"
         message = ""
         try:
-            response_status, _ = proxy_request(
-                url,
-                timeout=timeout_seconds,
-                headers={"User-Agent": f"clash-verge-webport/{APP_VERSION}"},
-            )
-            if response_status < 400:
-                status = "Yes"
-                probe_status = "success"
+            if item_name == "Muse AI":
+                status = probe_muse(timeout_seconds)
+                probe_status = "success" if status == "Yes" else "failed"
             else:
-                status = "No"
-                probe_status = "failed"
-                message = f"HTTP {response_status}"
+                response_status, _ = proxy_request(
+                    url,
+                    timeout=timeout_seconds,
+                    headers={"User-Agent": f"clash-verge-webport/{APP_VERSION}"},
+                )
+                if response_status < 400:
+                    status = "Yes"
+                    probe_status = "success"
+                else:
+                    status = "No"
+                    probe_status = "failed"
+                    message = f"HTTP {response_status}"
         except Exception as exc:
             public_code, error_message = classify_public_probe_error(exc)
             if public_code == "TIMEOUT":
@@ -4321,7 +4483,7 @@ def check_unlock_status(
             "name": item_name,
             "status": status,
             "probe_status": probe_status,
-            "region": region,
+            "region": None if item_name == "Muse AI" else region,
             "check_time": iso_now(),
             "message": message,
         }
@@ -4491,6 +4653,17 @@ def invoke_command(cmd: str, args: dict[str, Any]) -> Any:
         return None
     if cmd in {"take_dns_override_notice", "take_service_repair_notice"}:
         return False
+    if cmd == "record_selected_node" and args.get("groupName") == "GLOBAL":
+        # Remember explicit DIRECT/REJECT so entering global mode honors the choice.
+        with PROFILE_MUTATION_LOCK:
+            profiles = get_profiles_state()
+            for item in profiles["items"]:
+                if item.get("uid") == profiles.get("current"):
+                    selected = [p for p in item.get("selected") or [] if p.get("name") != "GLOBAL"]
+                    item["selected"] = selected + [{"name": "GLOBAL", "now": args.get("node")}]
+                    save_profiles_state(profiles)
+                    break
+        return None
     if cmd in {"record_selected_node", "forget_selected_node", "sync_runtime_providers"}:
         return None  # Mihomo owns selections/providers; no desktop tray/cache to sync.
     if cmd == "upgrade_clash_core":
@@ -4549,7 +4722,14 @@ def invoke_command(cmd: str, args: dict[str, Any]) -> Any:
         return {"status": "available"}
 
     if cmd == "get_profiles":
-        return get_profiles_state()
+        profiles = copy.deepcopy(get_profiles_state())
+        for item in profiles["items"]:
+            item.pop(RULES_FIELD, None)
+            item["option"] = {**(item.get("option") or {}), "rules": RULES_PREFIX + str(item["uid"])}
+        return profiles
+
+    if cmd == "save_profile_rules":
+        return save_profile_rules(args)
 
     if cmd == "get_clash_mode":
         return get_clash_mode()
@@ -4561,7 +4741,8 @@ def invoke_command(cmd: str, args: dict[str, Any]) -> Any:
         set_log_context(stage="write")
         item = args.get("item") or {}
         file_data = args.get("fileData")
-        create_profile_item(item, file_data)
+        with PROFILE_MUTATION_LOCK:
+            create_profile_item(public_profile_patch(item, {}), file_data)
         return None
 
     if cmd == "import_profile":
@@ -4611,11 +4792,16 @@ def invoke_command(cmd: str, args: dict[str, Any]) -> Any:
 
     if cmd == "read_profile_file":
         uid = str(args.get("index") or "")
+        if uid.startswith(RULES_PREFIX):
+            item = profile_for_rules(get_profiles_state(), uid)
+            return json.dumps(item.get(RULES_FIELD, {}), ensure_ascii=False)
         set_log_context(profile_uid=uid, stage="read")
         return profile_path(uid).read_text(encoding="utf-8")
 
     if cmd == "save_profile_file":
         uid = str(args.get("index") or "")
+        if uid.startswith(RULES_PREFIX):
+            raise ValueError("请使用规则扩展保存接口")
         set_log_context(profile_uid=uid, stage="write")
         if not PROFILE_MUTATION_LOCK.acquire(blocking=False):
             return {"status": "busy"}
@@ -4639,7 +4825,8 @@ def invoke_command(cmd: str, args: dict[str, Any]) -> Any:
     if cmd == "patch_profile":
         uid = str(args.get("index") or "")
         set_log_context(profile_uid=uid, stage="write")
-        patch_profile_record(uid, args.get("profile") or {})
+        with PROFILE_MUTATION_LOCK:
+            patch_profile_record(uid, args.get("profile") or {})
         return None
 
     if cmd == "update_profile":
@@ -4658,36 +4845,51 @@ def invoke_command(cmd: str, args: dict[str, Any]) -> Any:
                 if profiles.get("current") == uid:
                     mark_runtime_profile_degraded(f"刷新活动订阅失败: {exc}")
                 raise
-            atomic_write_text(profile_path(uid), payload)
-            set_log_context(stage="write")
-            item["updated"] = now_ms()
-            item["extra"] = extra
-            save_profiles_state(profiles)
-            if profiles.get("current") == uid:
-                set_log_context(stage="apply")
-                apply_current_profile()
+            # Fetches may overlap user edits. Merge into the latest profile only.
+            with PROFILE_MUTATION_LOCK:
+                before = get_profiles_state()
+                updated = copy.deepcopy(before)
+                fresh = next((p for p in updated["items"] if p["uid"] == uid), None)
+                if not fresh or fresh.get("url") != item["url"] or fresh.get("type") != "remote":
+                    raise ValueError("订阅已变更，请重试")
+                path = profile_path(uid)
+                previous_file = path.read_bytes()
+                set_log_context(stage="write")
+                fresh.update(updated=now_ms(), extra=extra)
+                atomic_write_text(path, payload)
+                try:
+                    save_profiles_state(updated)
+                    if updated.get("current") == uid:
+                        set_log_context(stage="apply")
+                        apply_current_profile()
+                except Exception:
+                    atomic_write_bytes(path, previous_file)
+                    save_profiles_state(before)
+                    raise
         return None
 
     if cmd == "delete_profile":
         uid = str(args.get("index") or "")
         set_log_context(profile_uid=uid, stage="write")
-        delete_profile_record(uid)
+        with PROFILE_MUTATION_LOCK:
+            delete_profile_record(uid)
         return None
 
     if cmd == "reorder_profile":
-        active_id = str(args.get("activeId") or "")
-        over_id = str(args.get("overId") or "")
-        profiles = get_profiles_state()
-        items = profiles.get("items") or []
-        active_index = next((idx for idx, item in enumerate(items) if item.get("uid") == active_id), None)
-        over_index = next((idx for idx, item in enumerate(items) if item.get("uid") == over_id), None)
-        if active_index is None or over_index is None:
+        with PROFILE_MUTATION_LOCK:
+            active_id = str(args.get("activeId") or "")
+            over_id = str(args.get("overId") or "")
+            profiles = get_profiles_state()
+            items = profiles.get("items") or []
+            active_index = next((idx for idx, item in enumerate(items) if item.get("uid") == active_id), None)
+            over_index = next((idx for idx, item in enumerate(items) if item.get("uid") == over_id), None)
+            if active_index is None or over_index is None:
+                return None
+            item = items.pop(active_index)
+            items.insert(over_index, item)
+            profiles["items"] = items
+            save_profiles_state(profiles)
             return None
-        item = items.pop(active_index)
-        items.insert(over_index, item)
-        profiles["items"] = items
-        save_profiles_state(profiles)
-        return None
 
     if cmd == "patch_profiles_config":
         if not PROFILE_MUTATION_LOCK.acquire(blocking=False):
@@ -4706,7 +4908,11 @@ def invoke_command(cmd: str, args: dict[str, Any]) -> Any:
                 and not patch.get("items")
             )
             if "items" in patch and isinstance(patch["items"], list):
-                profiles["items"] = patch["items"]
+                existing = {p["uid"]: p for p in profiles["items"]}
+                profiles["items"] = [
+                    public_profile_patch(entry, existing.get(entry.get("uid"), {}))
+                    for entry in patch["items"] if isinstance(entry, dict)
+                ]
             if "current" in patch and patch["current"] != profiles.get("current"):
                 profiles["current"] = patch["current"]
             profiles, _ = normalize_profiles_state(profiles)
@@ -4826,11 +5032,15 @@ def invoke_command(cmd: str, args: dict[str, Any]) -> Any:
 
     if cmd == "update_proxy_chain_config_in_runtime":
         items = args.get("proxyChainConfig")
-        if items is None:
-            save_json(PROXY_CHAIN_PATH, {"items": []})
-        else:
-            save_json(PROXY_CHAIN_PATH, {"items": list(items)})
-        return None
+        if items:
+            # A desktop relay draft cannot configure a host-native chain. Never
+            # tell the UI to select the last hop as if the whole chain existed.
+            return validation_invalid(
+                ValueError("LazyCat Web 暂不支持动态代理链，请在订阅中配置链路。"),
+                fallback_code="PROXY_CHAIN_UNSUPPORTED",
+            )
+        save_json(PROXY_CHAIN_PATH, {"items": []})
+        return validation_valid()
 
     if cmd == "patch_clash_config":
         payload = args.get("payload") or {}
@@ -4858,10 +5068,17 @@ def invoke_command(cmd: str, args: dict[str, Any]) -> Any:
         return {"secret": controller_secret()}
 
     if cmd == "patch_clash_mode":
-        overlay = load_overlay()
-        overlay["mode"] = args.get("payload") or "rule"
-        save_overlay(overlay)
-        apply_runtime_for_current_or_empty_state()
+        mode = args.get("payload")
+        if mode not in ("rule", "global", "direct"):
+            raise ValueError("无效的代理模式")
+        with PROFILE_MUTATION_LOCK:
+            previous = load_overlay()
+            save_overlay({**previous, "mode": mode})
+            try:
+                apply_runtime_for_current_or_empty_state()
+            except Exception:
+                save_overlay(previous)
+                raise
         return None
 
     if cmd == "get_clash_logs":
@@ -4925,6 +5142,9 @@ def invoke_command(cmd: str, args: dict[str, Any]) -> Any:
 
     if cmd == "validate_dns_config":
         return list(validate_dns_state(load_dns_state()))
+
+    if cmd == "set_dns_override":
+        raise ValueError("LazyCat Web 的 DNS 配置由宿主机统一管理，所有订阅共用。")
 
     if cmd == "apply_dns_config":
         verge = get_verge_config_state()

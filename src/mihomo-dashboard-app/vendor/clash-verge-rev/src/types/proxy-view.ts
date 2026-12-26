@@ -1,86 +1,15 @@
-export interface ProxyViewV1 {
-  schemaVersion: 1
-  orderSource: 'runtime' | 'fallback'
-  providerState: 'ready' | 'unavailable'
-  global: ProxyGroupView | null
-  direct: string | null
-  groups: ProxyGroupView[]
-  records: Record<string, ProxyNodeView>
-  standalone: string[]
-  providers: ProxyProviderView[]
-}
-
-interface ProxyCapabilities {
-  udp: boolean
-  xudp: boolean
-  tfo: boolean
-  mptcp: boolean
-  smux: boolean
-}
-
-interface DelayHistory {
-  time: string
-  delay: number
-}
-
-export interface ProxyGroupView extends ProxyCapabilities {
-  name: string
-  type: string
-  alive: boolean
-  now?: string
-  fixed?: string
-  hidden?: boolean
-  icon?: string
-  testUrl?: string
-  history: DelayHistory[]
-  extra?: Record<string, { alive: boolean; history: DelayHistory[] }>
-  members: ProxyMemberRef[]
-}
-
-export interface ProxyNodeView extends ProxyCapabilities {
-  recordId: string
-  name: string
-  type: string
-  alive: boolean
-  history: DelayHistory[]
-  extra?: Record<string, { alive: boolean; history: DelayHistory[] }>
-  id?: string
-  hidden?: boolean
-  icon?: string
-  testUrl?: string
-  source:
-    | { kind: 'core'; proxyName: string }
-    | { kind: 'provider'; providerName: string; proxyName: string }
-}
-
-type ProxyMemberUnresolvedReason =
-  | 'missing'
-  | 'ambiguous'
-  | 'provider-unavailable'
-
-export type ProxyMemberRef =
-  | { kind: 'group'; name: string }
-  | { kind: 'node'; name: string; recordId: string }
-  | {
-      kind: 'unresolved'
-      name: string
-      reason: ProxyMemberUnresolvedReason
-    }
-
-interface ProxyProviderView {
-  name: string
-  vehicleType: 'HTTP' | 'File' | 'Inline'
-  updatedAt?: string
-  subscriptionInfo?: ProxySubscriptionInfo
-  proxyRecordIds: string[]
-}
-
-interface ProxySubscriptionInfo {
-  upload: number
-  download: number
-  total: number
-  expire: number
-}
+import type {
+  ProxyViewV1_Serialize as ProxyViewV1,
+  ProxyGroupView_Serialize as ProxyGroupView,
+  ProxyNodeView_Serialize as ProxyNodeView,
+  ProxyMemberRef,
+} from '@/services/bindings'
+export type {
+  ProxyViewV1_Serialize as ProxyViewV1,
+  ProxyGroupView_Serialize as ProxyGroupView,
+  ProxyNodeView_Serialize as ProxyNodeView,
+  ProxyMemberRef,
+} from '@/services/bindings'
 
 export type ResolvedProxyMember =
   | {
@@ -191,19 +120,20 @@ const selectRuntimeStandaloneNodes = (
   view: ProxyViewV1,
   runtimeProxies: unknown,
 ) => {
-  const runtimeProxyNames = new Set(
-    (Array.isArray(runtimeProxies) ? runtimeProxies : []).flatMap((proxy) => {
+  const coreNodes = new Map(
+    resolveStandaloneNodes(view).flatMap((node) =>
+      node.source.kind === 'core' ? [[node.source.proxyName, node]] : [],
+    ),
+  )
+  return (Array.isArray(runtimeProxies) ? runtimeProxies : []).flatMap(
+    (proxy) => {
       const name =
         typeof proxy === 'object' && proxy !== null && 'name' in proxy
           ? proxy.name
           : undefined
-      return typeof name === 'string' && name.length > 0 ? [name] : []
-    }),
-  )
-  return resolveStandaloneNodes(view).filter(
-    (node) =>
-      node.source.kind === 'core' &&
-      runtimeProxyNames.has(node.source.proxyName),
+      const node = typeof name === 'string' ? coreNodes.get(name) : undefined
+      return node ? [node] : []
+    },
   )
 }
 
@@ -226,7 +156,7 @@ export const selectRuleChainMembers = (
   })
 }
 
-const sameSource = (
+export const sameSource = (
   left: ProxyNodeView['source'],
   right: ProxyNodeView['source'],
 ) =>

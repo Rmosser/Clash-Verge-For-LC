@@ -16,7 +16,7 @@ const { URL } = require("url");
 
 const PORT = parseInt(process.env.PORT || "3001", 10);
 const TIMEOUT_MS = parseInt(process.env.TIMEOUT_MS || "25000", 10);
-const MAX_BYTES = parseInt(process.env.MAX_BYTES || String(12 * 1024 * 1024), 10);
+const MAX_BYTES = parseInt(process.env.MAX_BYTES || String(4 * 1024 * 1024), 10);
 const ALLOW_LOOPBACK = String(process.env.ALLOW_LOOPBACK || "") === "1";
 const VERGE_API_BASE = process.env.VERGE_API_BASE || "http://host.lzcapp:9091";
 
@@ -256,12 +256,19 @@ function performRequest(targetUrl, options) {
         let total = 0;
         let tooLarge = false;
 
+        resp.on("error", reject);
+        resp.on("aborted", () => reject(new Error("upstream response aborted")));
         resp.on("data", (chunk) => {
           if (tooLarge) return;
           total += chunk.length;
           if (total > options.maxBytes) {
             tooLarge = true;
-            req.destroy();
+            // Destroying the stream does not guarantee an end event.
+            resolve({
+              statusCode: 413,
+              headers: { "content-type": "text/plain; charset=utf-8" },
+              body: Buffer.from("response too large\n")
+            });
             resp.destroy();
             return;
           }
@@ -269,15 +276,9 @@ function performRequest(targetUrl, options) {
         });
 
         resp.on("end", () => {
-          if (tooLarge) {
-            resolve({
-              statusCode: 413,
-              headers: { "content-type": "text/plain; charset=utf-8" },
-              body: Buffer.from("response too large\n")
-            });
-            return;
+          if (!tooLarge) {
+            resolve({ statusCode, headers, body: Buffer.concat(chunks, total) });
           }
-          resolve({ statusCode, headers, body: Buffer.concat(chunks, total) });
         });
       }
     );

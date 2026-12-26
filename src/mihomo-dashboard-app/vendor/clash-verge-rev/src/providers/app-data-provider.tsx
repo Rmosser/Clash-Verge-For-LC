@@ -1,10 +1,11 @@
-import React, { useCallback, useMemo, useRef } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   getBaseConfig,
   getRuleProviders,
   getRules,
 } from 'tauri-plugin-mihomo-api'
 
+import { resolveClashMode } from '@/hooks/clash-mode'
 import { useClashInfo, useRuntimeConfig } from '@/hooks/use-clash'
 import { useVerge } from '@/hooks/use-verge'
 import { getProxyView, getSystemProxy } from '@/services/cmds'
@@ -26,7 +27,9 @@ const TQ_MIHOMO = {
   refetchOnReconnect: false,
   staleTime: 1500,
   retry: 3,
-  retryDelay: (attempt: number) => Math.min(200 * 2 ** attempt, 3000),
+  // SWR's default retry waits about 2^retryCount * errorRetryInterval with
+  // jitter, so 100 reproduces the previous 200 * 2^attempt backoff.
+  retryDelay: 100,
 } as const
 
 const TQ_DEFAULTS = {
@@ -51,6 +54,11 @@ export const AppDataProvider = ({
   const { verge } = useVerge()
   const { data: runtimeConfig } = useRuntimeConfig()
   const { clashInfo } = useClashInfo()
+  const [proxyViewConsumers, setProxyViewConsumers] = useState(0)
+  const registerProxyViewConsumer = useCallback(() => {
+    setProxyViewConsumers((count) => count + 1)
+    return () => setProxyViewConsumers((count) => count - 1)
+  }, [])
 
   const {
     data: proxyView,
@@ -60,7 +68,7 @@ export const AppDataProvider = ({
   } = useQuery({
     queryKey: ['getProxyView'],
     queryFn: getProxyView,
-    refetchInterval: 15000,
+    refetchInterval: proxyViewConsumers > 0 ? 15000 : false,
     refetchIntervalInBackground: false,
     ...TQ_MIHOMO,
   })
@@ -105,6 +113,20 @@ export const AppDataProvider = ({
   const refreshSysproxy = useStableFn(_refetchSysproxy)
   const refreshRuleProviders = useStableFn(_refetchRuleProviders)
 
+  const retriedConfigRef = useRef(false)
+  useEffect(() => {
+    if (runningMode === 'NotRunning') {
+      retriedConfigRef.current = false
+      return
+    }
+    if (!runningMode || isClashConfigPending || retriedConfigRef.current) return
+    if (resolveClashMode(clashConfig?.mode)) return
+
+    // SWR may exhaust its retries before the core starts accepting requests.
+    retriedConfigRef.current = true
+    void refreshClashConfig()
+  }, [runningMode, isClashConfigPending, clashConfig?.mode, refreshClashConfig])
+
   const refreshAll = useCallback(async () => {
     await Promise.all([
       refreshProxy(),
@@ -126,8 +148,9 @@ export const AppDataProvider = ({
       proxyView,
       isProxyViewPending,
       isProxyViewError: Boolean(proxyViewError),
+      registerConsumer: registerProxyViewConsumer,
     }),
-    [proxyView, isProxyViewPending, proxyViewError],
+    [proxyView, isProxyViewPending, proxyViewError, registerProxyViewConsumer],
   )
 
   const rulesValue = useMemo(

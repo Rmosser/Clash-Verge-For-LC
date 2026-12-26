@@ -83,6 +83,10 @@ bash scripts/deploy_microserver.sh --confirm \
 `/var/lib/mihomo/rollback/` 保存旧二进制、asset SHA256 和状态；下载校验、
 `mihomo -t`、systemd active 或 controller `/version` 失败时自动回滚。
 
+当 WebPort 也有更新时，使用同一 Git 候选的 `bash scripts/deploy_verge_api.sh --confirm` 配套更新 API、unit 和运行契约，安装已通过 LPK lint 和镜像层完整性检查的同一份包。每条宿主机命令都显式指定 `MICROSERVER_HOST`，安装前另行核对 CLI 当前目标。核实 `/runtime-info?scope=contract` 的版本、构建标识和代码提交，更新自举 generation 后检查 current 与 applied 一致且没有 pending。
+
+升级前后分别对比 `/etc/mihomo/config.yaml` 的摘要、TUN 和 DNS 开关、`127.0.0.1:1053` 监听、系统解析路径和两个显式代理入口。已有内置 DNS 监听时，core-only 命令中的保守默认值不会覆盖现场设置。
+
 手动回滚：
 
 ```bash

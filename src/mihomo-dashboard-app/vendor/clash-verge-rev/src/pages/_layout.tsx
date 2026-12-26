@@ -3,8 +3,7 @@ import { getRuntimeContractWarning } from '@root/browser/runtime'
 import { Alert, Paper, ThemeProvider } from '@mui/material'
 import dayjs from 'dayjs'
 import relativeTime from 'dayjs/plugin/relativeTime'
-import { useCallback, useEffect, useMemo, useRef } from 'react'
-import { useTranslation } from 'react-i18next'
+import { useCallback, useEffect, useMemo } from 'react'
 import { Outlet, useNavigate } from 'react-router'
 
 import { BaseErrorBoundary } from '@/components/base'
@@ -30,10 +29,55 @@ import {
   usePendingFailures,
 } from './_layout/hooks'
 
+import 'dayjs/locale/ar'
+import 'dayjs/locale/de'
+import 'dayjs/locale/es'
+import 'dayjs/locale/fa'
+import 'dayjs/locale/id'
+import 'dayjs/locale/ja'
+import 'dayjs/locale/ko'
+import 'dayjs/locale/pt'
 import 'dayjs/locale/ru'
+import 'dayjs/locale/tr'
+import 'dayjs/locale/vi'
 import 'dayjs/locale/zh-cn'
+import 'dayjs/locale/zh-tw'
 
 dayjs.extend(relativeTime)
+
+/**
+ * App locale codes that differ from the Day.js bundle names. `dayjs.locale()`
+ * keeps the previous locale when the name is unknown, so passing `jp` or
+ * `zhtw` silently left relative timestamps in English.
+ */
+const DAYJS_LOCALE_ALIASES: Record<string, string> = {
+  jp: 'ja',
+  zh: 'zh-cn',
+  zhtw: 'zh-tw',
+}
+
+/** Bundles imported above; languages without one (Tatar) fall back to English. */
+const DAYJS_LOCALES = new Set([
+  'ar',
+  'de',
+  'en',
+  'es',
+  'fa',
+  'id',
+  'ja',
+  'ko',
+  'pt',
+  'ru',
+  'tr',
+  'vi',
+  'zh-cn',
+  'zh-tw',
+])
+
+const resolveDayjsLocale = (language: string) => {
+  const locale = DAYJS_LOCALE_ALIASES[language] ?? language
+  return DAYJS_LOCALES.has(locale) ? locale : 'en'
+}
 
 const OS = getSystem()
 
@@ -41,7 +85,6 @@ const Layout = () => {
   const warning = getRuntimeContractWarning()
   const mode = useThemeMode()
   const isDark = mode !== 'light'
-  const { t } = useTranslation()
   const { theme } = useCustomTheme()
   const { verge } = useVerge()
   const { language } = verge ?? {}
@@ -49,7 +92,6 @@ const Layout = () => {
   const { switchLanguage } = useI18n()
   const navigate = useNavigate()
   const themeReady = useMemo(() => Boolean(theme), [theme])
-  const windowControlsRef = useRef<any>(null)
   const { decorated } = useWindowDecorations()
 
   const customTitlebar = useMemo(
@@ -60,7 +102,7 @@ const Layout = () => {
             className="the_titlebar-drag-region"
             data-tauri-drag-region="true"
           />
-          <WindowControls ref={windowControlsRef} />
+          <WindowControls />
         </div>
       ) : null,
     [decorated],
@@ -72,12 +114,12 @@ const Layout = () => {
     (payload: [string, string]) => {
       const [status, msg] = payload
       try {
-        handleNoticeMessage(status, msg, t, navigate)
+        handleNoticeMessage(status, msg, navigate)
       } catch (error) {
         console.error('[通知处理] 失败:', error)
       }
     },
-    [t, navigate],
+    [navigate],
   )
 
   useEventBus(handleNotice)
@@ -85,7 +127,7 @@ const Layout = () => {
 
   useEffect(() => {
     if (language) {
-      dayjs.locale(language === 'zh' ? 'zh-cn' : language)
+      dayjs.locale(resolveDayjsLocale(language))
       switchLanguage(language)
     }
   }, [language, switchLanguage])
@@ -115,20 +157,6 @@ const Layout = () => {
       <NoticeManager position={verge?.notice_position} />
       <ServiceMigrationDialog />
       <SysproxyPrivilegeDialog />
-      <div
-        style={{
-          animation: 'fadeIn 0.5s',
-          WebkitAnimation: 'fadeIn 0.5s',
-        }}
-      />
-      <style>
-        {`
-            @keyframes fadeIn {
-              from { opacity: 0; }
-              to { opacity: 1; }
-            }
-          `}
-      </style>
       <Paper
         square
         elevation={0}

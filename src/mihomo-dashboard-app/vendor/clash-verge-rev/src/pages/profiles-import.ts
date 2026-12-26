@@ -49,7 +49,7 @@ export const hasReadyNodes = (
   proxyData: {
     proxies?: IProxyItem[];
   },
-  providerRecord: Record<string, IProxyProviderItem>,
+  providerRecord: Record<string, import('tauri-plugin-mihomo-api').ProxyProvider>,
 ) => {
   const leafProxyCount = (proxyData?.proxies || []).filter((proxy) => {
     const name = String(proxy?.name || "").toUpperCase();

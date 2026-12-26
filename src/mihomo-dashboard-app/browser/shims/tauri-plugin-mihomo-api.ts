@@ -6,8 +6,30 @@ import {
 } from "../runtime";
 
 export type BaseConfig = IConfigData;
-export type ProxyProvider = IProxyProviderItem;
-export type RuleProvider = IRuleProviderItem;
+export interface ProxyProvider {
+  name: string;
+  type: string;
+  proxies: IProxyItem[];
+  updatedAt: string;
+  vehicleType: string;
+  subscriptionInfo?: {
+    Upload: number;
+    Download: number;
+    Total: number;
+    Expire: number;
+  };
+}
+
+export interface RuleProvider {
+  name: string;
+  behavior: string;
+  format: string;
+  ruleCount: number;
+  type: string;
+  updatedAt: string;
+  vehicleType: string;
+}
+
 export type Rule = {
   type: string;
   payload: string;
@@ -31,7 +53,9 @@ export type DelayProbeResult = {
 };
 export type ProxyDelay = DelayProbeResult;
 export type LogLevel = "DEBUG" | "INFO" | "WARNING" | "ERROR" | "SILENT";
-export type Message = { type: "Text"; data: string };
+export type ConnectionFrame = IConnections;
+export type Log = ILogItem;
+export type Memory = { inuse: number; oslimit?: number };
 
 const encodeName = (value: string) => encodeURIComponent(value);
 
@@ -59,7 +83,7 @@ const wsBase = () => {
   return url;
 };
 
-type Listener = (msg: Message) => void;
+type Decode<T> = (payload: Record<string, unknown>) => T | null;
 
 export const normalizeTraffic = (value: unknown): Traffic => {
   const candidate = value && typeof value === "object" ? value : {};
@@ -77,53 +101,61 @@ export const normalizeTraffic = (value: unknown): Traffic => {
   };
 };
 
-export class MihomoWebSocket {
-  private listeners = new Set<Listener>();
+export class MihomoWebSocket<Frame extends object = object> {
   private static all = new Set<MihomoWebSocket>();
+  private listeners = new Set<(frame: object) => void>();
+  private errors = new Set<(message: string) => void>();
+  private closed = false;
 
-  constructor(
+  private constructor(
     private socket: WebSocket,
-    summary = false,
+    decode: Decode<Frame>,
   ) {
     MihomoWebSocket.all.add(this);
     socket.addEventListener("message", (event) => {
-      let data = String(event.data ?? "");
-      if (summary) {
-        try {
-          const payload = JSON.parse(data);
-          if (!Array.isArray(payload.connections)) return;
-          data = JSON.stringify({ count: payload.connections.length });
-        } catch {
-          return;
-        }
+      if (this.closed) return;
+      let value: unknown;
+      try {
+        value = JSON.parse(event.data);
+      } catch {
+        return;
       }
-      const message: Message = { type: "Text", data };
-      this.listeners.forEach((listener) => listener(message));
+      if (!value || typeof value !== "object" || Array.isArray(value)) return;
+      const frame = decode(value as Record<string, unknown>);
+      if (frame) this.listeners.forEach((listener) => listener(frame));
     });
-    socket.addEventListener("close", () => {
-      MihomoWebSocket.all.delete(this);
-    });
-    socket.addEventListener("error", () => {
-      this.listeners.forEach((listener) =>
-        listener({ type: "Text", data: "Websocket error" }),
-      );
-    });
+    const disconnected = () => {
+      if (this.closed) return;
+      this.errors.forEach((listener) => listener("Websocket error"));
+      void this.close();
+    };
+    socket.addEventListener("close", disconnected);
+    socket.addEventListener("error", disconnected);
   }
 
-  addListener(listener: Listener) {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
+  addListener(listener: (frame: Frame) => void) {
+    const receive = (value: object) => listener(value as Frame);
+    this.listeners.add(receive);
+    return () => this.listeners.delete(receive);
+  }
+
+  addErrorListener(listener: (message: string) => void) {
+    this.errors.add(listener);
+    return () => this.errors.delete(listener);
   }
 
   async close() {
+    this.closed = true;
     this.listeners.clear();
+    this.errors.clear();
     MihomoWebSocket.all.delete(this);
-    if (this.socket.readyState === WebSocket.OPEN) {
-      this.socket.close();
-    }
+    if (this.socket.readyState === WebSocket.OPEN) this.socket.close();
   }
 
-  private static async connect(pathWithQuery: string, summary = false) {
+  private static async connect<T extends object>(
+    pathWithQuery: string,
+    decode: Decode<T>,
+  ) {
     const [pathname, rawQuery = ""] = pathWithQuery.split("?", 2);
     const url = wsBase();
     url.pathname = `${url.pathname.replace(/\/$/, "")}${pathname}`;
@@ -144,28 +176,50 @@ export class MihomoWebSocket {
         },
       );
     });
-    return new MihomoWebSocket(socket, summary);
+    return new MihomoWebSocket(socket, decode);
   }
 
   static connect_traffic() {
-    return MihomoWebSocket.connect("/traffic");
+    return MihomoWebSocket.connect("/traffic", normalizeTraffic);
   }
 
   static connect_memory() {
-    return MihomoWebSocket.connect("/memory");
+    return MihomoWebSocket.connect<Memory>("/memory", ({ inuse, oslimit }) =>
+      typeof inuse === "number"
+        ? { inuse, oslimit: typeof oslimit === "number" ? oslimit : undefined }
+        : null,
+    );
   }
 
   static connect_connections_count() {
-    return MihomoWebSocket.connect("/connections", true);
+    return MihomoWebSocket.connect("/connections", ({ connections }) =>
+      Array.isArray(connections)
+        ? { count: connections.length }
+        : connections === null
+          ? { count: 0 }
+          : null,
+    );
   }
 
   static connect_connections() {
-    return MihomoWebSocket.connect("/connections");
+    return MihomoWebSocket.connect<ConnectionFrame>(
+      "/connections",
+      (data) =>
+        // The throttled connection hook validates the full snapshot before publishing.
+        ({
+          ...data,
+          connections: data.connections === null ? [] : data.connections,
+        }) as ConnectionFrame,
+    );
   }
 
   static connect_logs(level: LogLevel) {
-    return MihomoWebSocket.connect(
+    return MihomoWebSocket.connect<Log>(
       `/logs?level=${encodeURIComponent(level.toLowerCase())}`,
+      ({ type, payload }) =>
+        typeof type === "string" && typeof payload === "string"
+          ? { type, payload }
+          : null,
     );
   }
 
@@ -197,7 +251,7 @@ export const getRuleProviders = async () => {
   const data = await controllerJson<{
     providers: Record<string, RuleProvider>;
   }>("/providers/rules");
-  return data.providers ?? {};
+  return { providers: data.providers ?? {} };
 };
 export const getProxies = () =>
   controllerJson<{ proxies: Record<string, IProxyItem> }>("/proxies");
@@ -214,7 +268,9 @@ export const closeConnection = async (id: string) => {
   await deleteReq(`/connections/${encodeName(id)}`);
 };
 export const selectNodeForGroup = async (group: string, proxy: string) => {
-  await put(`/proxies/${encodeName(group)}`, { name: proxy });
+  const response = await put(`/proxies/${encodeName(group)}`, { name: proxy });
+  if (!response.ok)
+    throw new Error(`Proxy selection failed (HTTP ${response.status})`);
 };
 export const updateProxyProvider = async (provider: string) => {
   const response = await put(`/providers/proxies/${encodeName(provider)}`);
@@ -284,5 +340,6 @@ export const upgradeCore = async () => {
 };
 
 export const unfixedProxy = async (name: string) => {
-  await deleteReq(`/group/${encodeName(name)}`);
+  const response = await deleteReq(`/group/${encodeName(name)}`);
+  if (!response.ok) throw new Error(`Unfix failed (HTTP ${response.status})`);
 };

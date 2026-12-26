@@ -27,6 +27,140 @@ SPEC.loader.exec_module(MODULE)
 
 
 class MihomoVergeApiTests(unittest.TestCase):
+    def test_bootstrap_network_flags_are_scoped_to_their_own_section_and_default_off(self):
+        text = "enable: true\ntun:\n  nested:\n    enable: true\n  enable: false\ndns:\n  enable: true\n"
+        self.assertFalse(MODULE.section_enabled(text, "tun"))
+        self.assertTrue(MODULE.section_enabled(text, "dns"))
+        self.assertFalse(MODULE.section_enabled("tun:\n  options:\n    enable: true\n", "tun"))
+        self.assertFalse(MODULE.section_enabled("", "dns"))
+        self.assertFalse(MODULE.DEFAULT_VERGE_CONFIG["enable_tun_mode"])
+        self.assertFalse(MODULE.DEFAULT_VERGE_CONFIG["enable_dns_settings"])
+
+    def test_metadata_round_trip_keeps_rule_extension_and_cannot_bypass_compare_and_save(self):
+        extension = {"prepend": ["DOMAIN,example.test,DIRECT"]}
+        item = {"uid": "a", "option": {"rules": "original"}, MODULE.RULES_FIELD: extension}
+        profiles = {"current": "a", "items": [item]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(MODULE, "PROFILES_DIR", Path(tmp)), \
+             patch.object(MODULE, "ensure_state"), patch.object(MODULE, "get_profiles_state", return_value=profiles), \
+             patch.object(MODULE, "save_profiles_state") as save:
+            MODULE.profile_path("a").write_text("rules: []")
+            visible = MODULE.invoke_command("get_profiles", {})
+            self.assertNotIn(MODULE.RULES_FIELD, visible["items"][0])
+            visible["items"][0][MODULE.RULES_FIELD] = {"delete": ["MATCH,DIRECT"]}
+            visible["items"][0]["name"] = "renamed"
+            result = MODULE.invoke_command("patch_profiles_config", {"profiles": visible})
+            self.assertEqual(result["status"], "valid")
+            self.assertEqual(save.call_args.args[0]["items"][0], {**item, "name": "renamed"})
+            MODULE.invoke_command("patch_profile", {"index": "a", "profile": visible["items"][0]})
+            self.assertEqual(save.call_args.args[0]["items"][0][MODULE.RULES_FIELD], extension)
+            self.assertEqual(save.call_args.args[0]["items"][0]["option"]["rules"], "original")
+
+    def test_host_does_not_report_success_for_unsupported_desktop_features(self):
+        with patch.object(MODULE, "ensure_state"), patch.object(MODULE, "save_json") as save:
+            with self.assertRaisesRegex(ValueError, "DNS"):
+                MODULE.invoke_command("set_dns_override", {"enabled": True})
+            result = MODULE.invoke_command("update_proxy_chain_config_in_runtime", {"proxyChainConfig": ["A", "B"]})
+            self.assertEqual(result["status"], "invalid")
+            self.assertEqual(result["kind"], "PROXY_CHAIN_UNSUPPORTED")
+            save.assert_not_called()
+            self.assertEqual(MODULE.invoke_command("update_proxy_chain_config_in_runtime", {"proxyChainConfig": None})["status"], "valid")
+
+    def test_rules_are_scoped_to_profile_without_mutating_subscription(self):
+        profiles = {"current": "a", "items": [{"uid": "a"}, {"uid": "b"}]}
+        rule = "DOMAIN-SUFFIX,example.test,PROXY"
+        extension = {"prepend": [rule]}
+        with patch.object(MODULE, "ensure_state"), patch.object(MODULE, "get_profiles_state", return_value=profiles), \
+             patch.object(MODULE, "save_profiles_state") as save, patch.object(MODULE, "apply_current_profile") as apply:
+            result = MODULE.invoke_command("get_profiles", {})
+            self.assertNotIn("option", profiles["items"][0])
+            index = result["items"][0]["option"]["rules"]
+            self.assertEqual(json.loads(MODULE.invoke_command("read_profile_file", {"index": index})), {})
+            args = {"index": index, "extension": extension, "expected": {}, "requireActive": True}
+            self.assertEqual(MODULE.invoke_command("save_profile_rules", args)["status"], "valid")
+            apply.assert_called_once()
+            updated = save.call_args.args[0]
+            self.assertEqual(updated["items"][0][MODULE.RULES_FIELD], extension)
+            self.assertNotIn(MODULE.RULES_FIELD, updated["items"][1])
+            for profile in (self.PROFILE, self.PROFILE.replace("192.0.2.1", "192.0.2.2")):
+                text, _ = MODULE.build_runtime_text(
+                    item=updated["items"][0], base_text=profile, overlay_state={}, dns_state={},
+                    verge_state={"enable_tun_mode": False, "enable_dns_settings": False})
+                self.assertLess(text.index(rule), text.index("MATCH,PROXY"))
+                self.assertIn("external-controller: 172.18.0.1:9090", text)
+                self.assertNotIn(rule, profile)
+
+    def test_rule_edits_reject_stale_or_invalid_input_and_restore_previous_metadata(self):
+        profiles = {"current": "a", "items": [{"uid": "a"}, {"uid": "b"}]}
+        args = {"index": "lzc-rules:a", "extension": {"prepend": ["DOMAIN,a.test,REJECT"]},
+                "expected": {}, "requireActive": True}
+        with patch.object(MODULE, "ensure_state"), patch.object(MODULE, "get_profiles_state", return_value=profiles), \
+             patch.object(MODULE, "save_profiles_state") as save, \
+             patch.object(MODULE, "apply_current_profile", side_effect=RuntimeError("invalid")) as apply:
+            for patch_args in ({"index": "lzc-rules:b"}, {"index": "../elsewhere"},
+                               {"expected": {"prepend": ["MATCH,DIRECT"]}},
+                               {"extension": {"prepend": ["MATCH,DIRECT\nmode: direct"]}},
+                               {"extension": {"append": ["MATCH,DIRECT\u2028"]}},
+                               {"extension": {"delete": "invalid"}}, {"extension": {"proxy": []}}):
+                self.assertEqual(MODULE.invoke_command("save_profile_rules", {**args, **patch_args})["status"], "invalid")
+            save.assert_not_called()
+            apply.assert_not_called()
+            with MODULE.PROFILE_MUTATION_LOCK:
+                self.assertEqual(MODULE.invoke_command("save_profile_rules", args)["status"], "busy")
+            self.assertEqual(MODULE.invoke_command("save_profile_rules", args)["status"], "invalid")
+            self.assertEqual(save.call_count, 2)
+            self.assertEqual(save.call_args.args[0], profiles)
+            self.assertEqual(MODULE.invoke_command("save_profile_rules",
+                             {**args, "index": "lzc-rules:b", "requireActive": False})["status"], "valid")
+            apply.assert_called_once()
+
+    def test_rule_overlay_handles_flow_block_unindented_and_quoted_lists(self):
+        for source in ("rules: ['DOMAIN,a.test,DIRECT', 'MATCH,PROXY']\n",
+                       "rules: # old\n  - DOMAIN,a.test,DIRECT # keep the source\n  - MATCH,PROXY\n",
+                       'rules:\n- "DOMAIN,a.test,DIRECT"\n- MATCH,PROXY\n'):
+            source += "other: unchanged\n"
+            self.assertEqual(MODULE.merge_profile_rules(source, {}), source)
+            rendered = MODULE.merge_profile_rules(source, {
+                "delete": ["DOMAIN,a.test,DIRECT"], "prepend": ["DOMAIN,b.test,REJECT"],
+                "append": ["DOMAIN,c.test,DIRECT"]})
+            self.assertNotIn("a.test", rendered)
+            self.assertLess(rendered.index("b.test"), rendered.index("MATCH,PROXY"))
+            self.assertLess(rendered.index("MATCH,PROXY"), rendered.index("c.test"))
+            self.assertTrue(rendered.endswith("other: unchanged\n"))
+        with self.assertRaises(ValueError):
+            MODULE.merge_profile_rules("rules: *rules\n", {"prepend": ["MATCH,DIRECT"]})
+
+    def test_refresh_preserves_edits_during_download_and_rolls_back_failed_apply(self):
+        item = {"uid": "a", "type": "remote", "url": "https://example.test"}
+        old = {"current": "a", "items": [item]}
+        fresh = copy.deepcopy(old)
+        fresh["items"][0][MODULE.RULES_FIELD] = {"prepend": ["DOMAIN,a.test,DIRECT"]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(MODULE, "PROFILES_DIR", Path(tmp)), \
+             patch.object(MODULE, "ensure_state"), patch.object(MODULE, "get_profiles_state", side_effect=[old, fresh]), \
+             patch.object(MODULE, "fetch_remote_profile", return_value=("replacement", {}, {})), \
+             patch.object(MODULE, "save_profiles_state") as save, \
+             patch.object(MODULE, "apply_current_profile", side_effect=RuntimeError("invalid")):
+            MODULE.profile_path("a").write_text("previous")
+            with self.assertRaisesRegex(RuntimeError, "invalid"):
+                MODULE.invoke_command("update_profile", {"index": "a"})
+            self.assertIn(MODULE.RULES_FIELD, save.call_args_list[0].args[0]["items"][0])
+            self.assertEqual(save.call_args.args[0], fresh)
+            self.assertEqual(MODULE.profile_path("a").read_text(), "previous")
+
+    def test_global_choice_persists_and_failed_mode_switch_restores_overlay(self):
+        profiles = {"current": "a", "items": [{"uid": "a", "selected": [{"name": "OTHER", "now": "one"}]}]}
+        with patch.object(MODULE, "ensure_state"), patch.object(MODULE, "get_profiles_state", return_value=profiles), \
+             patch.object(MODULE, "save_profiles_state") as save:
+            for choice in ("REJECT", "DIRECT"):
+                MODULE.invoke_command("record_selected_node", {"groupName": "GLOBAL", "node": choice})
+            self.assertEqual(save.call_args.args[0]["items"][0]["selected"],
+                             [{"name": "OTHER", "now": "one"}, {"name": "GLOBAL", "now": "DIRECT"}])
+        with patch.object(MODULE, "ensure_state"), patch.object(MODULE, "load_overlay", return_value={"mode":"rule"}), \
+             patch.object(MODULE, "save_overlay") as save_mode, \
+             patch.object(MODULE, "apply_runtime_for_current_or_empty_state", side_effect=RuntimeError("bad")):
+            with self.assertRaises(RuntimeError):
+                MODULE.invoke_command("patch_clash_mode", {"payload":"global"})
+            self.assertEqual(save_mode.call_args.args[0], {"mode":"rule"})
+
     def test_upstream_runtime_state_reports_controller_failure(self):
         with patch.object(MODULE, "ensure_state"), patch.object(MODULE, "controller_request", side_effect=OSError("offline")):
             state = MODULE.invoke_command("get_runtime_state", {})
@@ -223,7 +357,7 @@ class MihomoVergeApiTests(unittest.TestCase):
         controller.assert_not_called()
 
     def test_upstream_core_upgrade_remains_stable_and_version_pinned(self):
-        with patch.object(MODULE, "ensure_state"), patch.object(MODULE, "upgrade_core_release", return_value={"STATUS": "already_current", "PREV_VERSION": "v1.19.33", "TARGET_VERSION": "v1.19.33"}) as upgrade:
+        with patch.object(MODULE, "ensure_state"), patch.object(MODULE, "upgrade_core_release", return_value={"STATUS": "already_current", "PREV_VERSION": "v1.19.36", "TARGET_VERSION": "v1.19.36"}) as upgrade:
             result = MODULE.invoke_command("upgrade_clash_core", {"force": True, "version": "alpha"})
         upgrade.assert_called_once_with("verge-mihomo")
         self.assertFalse(result["upgraded"])
@@ -1041,12 +1175,29 @@ class MihomoVergeApiTests(unittest.TestCase):
         with patch.object(MODULE, "load_runtime_contract", return_value=contract):
             payload = MODULE.runtime_contract_probe_payload()
 
-        self.assertEqual(payload["appVersion"], "2.5.8-webport.0")
+        self.assertEqual(payload["appVersion"], "2.6.0-webport.0")
         self.assertEqual(payload["apiSchemaVersion"], "2026.08-lzc-v2")
         self.assertEqual(payload["uiSchemaVersion"], "2026.08-lzc-v2")
         self.assertEqual(payload["systemProxy"], {"mode": "enabled"})
         self.assertNotIn("profileHealth", payload)
         self.assertNotIn("secret", payload)
+
+    def test_muse_challenge_is_not_reported_as_success_or_given_an_unrelated_region(self):
+        for url, body, expected in [
+            ("https://auth.muse.ai/", b"", "Risky"),
+            ("https://muse.ai/", b"Sorry, something went wrong", "Risky"),
+            ("https://muse.ai/", b"welcome", "Yes"),
+        ]:
+            with patch.object(MODULE, "current_region") as region, patch.object(MODULE, "build_mihomo_proxy_opener") as opener:
+                response = opener.return_value.open.return_value
+                response.read.return_value = body
+                response.geturl.return_value = url
+                response.getcode.return_value = 200
+                result = MODULE.run_unlock_probe("Muse AI")
+                region.assert_not_called()
+                self.assertEqual(result["data"]["summary"]["total"], 1)
+                self.assertEqual(result["data"]["items"][0]["status"], expected)
+                self.assertIsNone(result["data"]["items"][0]["region"])
 
     def test_check_unlock_status_runs_items_in_parallel(self) -> None:
         test_items = [
@@ -1373,8 +1524,8 @@ rules:
 
         self.assertEqual(ctx.exception.code, "PROFILE_FETCH_NETWORK_ERROR")
 
-    def test_runtime_contract_is_v252_webport(self) -> None:
-        self.assertEqual(MODULE.APP_VERSION, "2.5.8-webport.0")
+    def test_runtime_contract_is_v260_webport(self) -> None:
+        self.assertEqual(MODULE.APP_VERSION, "2.6.0-webport.0")
         self.assertEqual(MODULE.DEFAULT_RUNTIME_CONTRACT["apiSchemaVersion"], "2026.08-lzc-v2")
         self.assertEqual(MODULE.DEFAULT_RUNTIME_CONTRACT["uiSchemaVersion"], "2026.08-lzc-v2")
 

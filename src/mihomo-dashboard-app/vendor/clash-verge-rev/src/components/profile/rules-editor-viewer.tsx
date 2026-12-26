@@ -318,7 +318,7 @@ export const RulesEditorViewer = (props: Props) => {
           ruleRaw={item}
           onDelete={() => {
             if (isDeleted) {
-              setDeleteSeq(deleteSeq.filter((v) => v !== item))
+              setDeleteSeq((prev) => prev.filter((v) => v !== item))
             } else {
               setDeleteSeq((prev) => [...prev, item])
             }
@@ -333,13 +333,13 @@ export const RulesEditorViewer = (props: Props) => {
           type="prepend"
           ruleRaw={item}
           onDelete={() => {
-            setPrependSeq(prependSeq.filter((v) => v !== item))
+            setPrependSeq((prev) => prev.filter((v) => v !== item))
           }}
           onAppend={() => {
             setAppendSeq((prev) =>
               prev.includes(item) ? prev : [...prev, item],
             )
-            setPrependSeq(prependSeq.filter((v) => v !== item))
+            setPrependSeq((prev) => prev.filter((v) => v !== item))
           }}
         />
       )
@@ -350,13 +350,13 @@ export const RulesEditorViewer = (props: Props) => {
         type="append"
         ruleRaw={item}
         onDelete={() => {
-          setAppendSeq(appendSeq.filter((v) => v !== item))
+          setAppendSeq((prev) => prev.filter((v) => v !== item))
         }}
         onPrepend={() => {
           setPrependSeq((prev) =>
             prev.includes(item) ? prev : [...prev, item],
           )
-          setAppendSeq(appendSeq.filter((v) => v !== item))
+          setAppendSeq((prev) => prev.filter((v) => v !== item))
         }}
       />
     )
@@ -367,21 +367,22 @@ export const RulesEditorViewer = (props: Props) => {
     activeIndex: number,
     overIndex: number,
   ) => {
-    const list = category === 'prepend' ? prependSeq : appendSeq
-    const filtered =
-      category === 'prepend' ? filteredPrependSeq : filteredAppendSeq
     const setList = category === 'prepend' ? setPrependSeq : setAppendSeq
-    const activeRealIndex = findRealIndex(list, filtered, activeIndex)
-    const overRealIndex = findRealIndex(list, filtered, overIndex)
-    if (
-      activeRealIndex < 0 ||
-      overRealIndex < 0 ||
-      activeRealIndex === overRealIndex
-    ) {
-      return
-    }
+    // Recompute inside the updater: two writes in one batch must not read the same pre-batch array.
+    setList((prev) => {
+      const filtered = prev.filter(match)
+      const activeRealIndex = findRealIndex(prev, filtered, activeIndex)
+      const overRealIndex = findRealIndex(prev, filtered, overIndex)
+      if (
+        activeRealIndex < 0 ||
+        overRealIndex < 0 ||
+        activeRealIndex === overRealIndex
+      ) {
+        return prev
+      }
 
-    setList(arrayMove(list, activeRealIndex, overRealIndex))
+      return arrayMove(prev, activeRealIndex, overRealIndex)
+    })
   }
 
   const fetchContent = useCallback(async () => {
@@ -397,9 +398,9 @@ export const RulesEditorViewer = (props: Props) => {
       return
     }
 
-    setPrependSeq(obj?.prepend || [])
-    setAppendSeq(obj?.append || [])
-    setDeleteSeq(obj?.delete || [])
+    setPrependSeq((obj?.prepend || []).filter((rule) => rule !== null))
+    setAppendSeq((obj?.append || []).filter((rule) => rule !== null))
+    setDeleteSeq((obj?.delete || []).filter((rule) => rule !== null))
     hasLoadedSeqConfigRef.current = true
   }, [property])
 
@@ -417,9 +418,9 @@ export const RulesEditorViewer = (props: Props) => {
 
     hasLoadedSeqConfigRef.current = true
     startTransition(() => {
-      setPrependSeq(obj?.prepend ?? [])
-      setAppendSeq(obj?.append ?? [])
-      setDeleteSeq(obj?.delete ?? [])
+      setPrependSeq((obj?.prepend ?? []).filter((rule) => rule !== null))
+      setAppendSeq((obj?.append ?? []).filter((rule) => rule !== null))
+      setDeleteSeq((obj?.delete ?? []).filter((rule) => rule !== null))
     })
     setVisualization(true)
   }
@@ -469,9 +470,9 @@ export const RulesEditorViewer = (props: Props) => {
 
   const fetchProfile = useCallback(async () => {
     const data = await readProfileFile(profileUid) // 原配置文件
-    const groupsData = await readProfileFile(groupsUid) // groups配置文件
-    const mergeData = await readProfileFile(mergeUid) // merge配置文件
-    const globalMergeData = await readProfileFile('Merge') // global merge配置文件
+    const groupsData = groupsUid ? await readProfileFile(groupsUid) : '{}' // groups配置文件
+    const mergeData = mergeUid ? await readProfileFile(mergeUid) : '{}' // merge配置文件
+    const globalMergeData = '{}' // WebPort has no desktop global merge file
 
     const rulesObj = parseYamlSafe(data) as { rules: [] } | null
 
@@ -571,13 +572,12 @@ export const RulesEditorViewer = (props: Props) => {
 
   const handleSave = useLockFn(async () => {
     try {
-      const result = await mutate(() => saveProfileFile(property, currData), {
+      const result = await mutate(() => saveProfileFile(property, currData, prevData), {
         id: `save-profile-file:${property}`,
         errorNotice: false,
       })
       if (!(result.ok && result.value === true)) {
-        await fetchContent()
-        onClose()
+        showNotice.error('connections.ruleDialog.applyFailed')
         return
       }
       showNotice.success('shared.feedback.notifications.saved')
@@ -684,6 +684,9 @@ export const RulesEditorViewer = (props: Props) => {
                   ruleType.name !== 'SUB-RULE' && (
                     <TextField
                       autoComplete="new-password"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck="false"
                       size="small"
                       sx={{ minWidth: '240px' }}
                       slotProps={{
@@ -745,8 +748,9 @@ export const RulesEditorViewer = (props: Props) => {
                   onClick={() => {
                     try {
                       const raw = validateRule()
-                      if (prependSeq.includes(raw)) return
-                      setPrependSeq([raw, ...prependSeq])
+                      setPrependSeq((prev) =>
+                        prev.includes(raw) ? prev : [raw, ...prev],
+                      )
                     } catch (err: any) {
                       showNotice.error(err)
                     }
@@ -763,8 +767,9 @@ export const RulesEditorViewer = (props: Props) => {
                   onClick={() => {
                     try {
                       const raw = validateRule()
-                      if (appendSeq.includes(raw)) return
-                      setAppendSeq([...appendSeq, raw])
+                      setAppendSeq((prev) =>
+                        prev.includes(raw) ? prev : [...prev, raw],
+                      )
                     } catch (err: any) {
                       showNotice.error(err)
                     }

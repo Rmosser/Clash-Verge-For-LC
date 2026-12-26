@@ -4,8 +4,8 @@ set -Eeuo pipefail
 # This script is intentionally pinned. A floating upstream ref would make the
 # vendored WebPort non-reproducible and could silently import desktop code.
 readonly UPSTREAM_URL="https://github.com/clash-verge-rev/clash-verge-rev.git"
-readonly UPSTREAM_REF="v2.5.8"
-readonly UPSTREAM_COMMIT="4337bd85758d54d7b9044b2da3c9ac1176eae1f3"
+readonly UPSTREAM_REF="v2.6.0"
+readonly UPSTREAM_COMMIT="a5f58a7f5a95eb59cba5e6b7bbe3bb858185c8fd"
 
 readonly ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 readonly OVERLAY_ROOT="$ROOT_DIR/src/mihomo-dashboard-app/vendor-overlays/clash-verge-rev"

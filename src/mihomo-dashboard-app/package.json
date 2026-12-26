@@ -1,6 +1,6 @@
 {
   "name": "mihomo-dashboard-web",
-  "version": "2.5.8-webport.0",
+  "version": "2.6.0-webport.0",
   "private": true,
   "license": "GPL-3.0-only",
   "scripts": {
@@ -52,6 +52,7 @@
     "rehype-sanitize": "^6.0.0",
     "remark-gfm": "^4.0.1",
     "swr": "^2.4.2",
+    "tldts": "7.6.8",
     "types-pac": "^1.0.3",
     "validator": "^13.15.35"
   },
