@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/clash-verge-rev/clash-verge-rev.git",
-  "ref": "v2.5.8",
-  "commit": "4337bd85758d54d7b9044b2da3c9ac1176eae1f3",
+  "ref": "v2.6.0",
+  "commit": "a5f58a7f5a95eb59cba5e6b7bbe3bb858185c8fd",
   "sourcePath": "src",
   "overlay": "webport",
   "overlaySchema": "2026.08-lzc-v2"

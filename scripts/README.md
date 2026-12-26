@@ -9,6 +9,7 @@
 | `bash scripts/test.sh` | API、核心更新器、宿主机部署和恢复等本地测试 |
 | `python3 -B scripts/test_live_mirror_restore.py` | 重启恢复：Verge API 写出的 live 镜像被 bootstrap 校验接受、generation 不符或篡改时拒绝、节点选择恢复 |
 | `python3 -B scripts/test_pinned_proxy_contract.py` | 固定节点入口：unit 端口与 bridge、API 端口校验、部署回滚清单、旧 generation 兼容 |
+| `bash scripts/test_dashboard_base.sh` | 用模拟 Docker 验证 LPK 基础镜像缺失、缓存命中、架构错误和摘要约束 |
 | `bash scripts/test_deploy_settings.sh` | host-native TUN/DNS 默认值、显式 opt-in 与非法值 fail-closed |
 | `bash scripts/lint.sh` | shell 语法和 Python 编译检查 |
 | `python3 -I -B scripts/check_docs.py --all` | 文档入口、必需路径和本地链接 |
@@ -31,7 +32,7 @@ API 配对部署先验证宿主机的 core updater 可导入，并验证回滚�
 bootstrap 会把采样内容（含 core updater）发布为完整 generation，并在启动时通过 pending transaction
 做可恢复 reconcile；正常 live 配置可先被重启验收，不会无条件被旧 snapshot 覆盖。
 
-Mihomo core 更新默认固定为 `v1.19.33`。升级时使用
+Mihomo core 更新默认固定为 `v1.19.36`。升级时使用
 `deploy_microserver.sh --upgrade-core --only-core --core-version <tag>`；
 它会校验 GitHub release asset digest、候选二进制版本/架构、现有配置，
 并把备份和非敏感 release receipt 保存在远端 `/var/lib/mihomo/rollback/`。

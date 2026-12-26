@@ -1,15 +1,11 @@
-import { useCallback, useEffect, useRef } from 'react'
+import { useCallback, useRef } from 'react'
 
-import { getProfiles, patchProfile, patchProfilesConfig } from '@/services/cmds'
+import type { ProfilePatch } from '@/services/bindings'
+import { getProfiles, patchProfile } from '@/services/cmds'
 import { mutate } from '@/services/mutate'
-import { migrateProfileTestUrls } from '@/services/proxy-test-url'
-import { fetchCacheData, setCacheData, useQuery } from '@/services/query-client'
+import { profilesQueryKey } from '@/services/profiles'
+import { useQuery } from '@/services/query-client'
 import { debugLog } from '@/utils/debug'
-
-const profilesQueryKey = ['getProfiles'] as const
-
-export const fetchProfilesIntoCache = () =>
-  fetchCacheData(profilesQueryKey, getProfiles)
 
 export const useProfiles = () => {
   const {
@@ -35,49 +31,14 @@ export const useProfiles = () => {
     refetchInterval: false,
   })
 
-  useEffect(() => {
-    if (profiles) migrateProfileTestUrls(profiles)
-  }, [profiles])
-
   const refetchRef = useRef(refetch)
   refetchRef.current = refetch
   const mutateProfiles = useCallback(async () => {
     await refetchRef.current()
   }, [])
 
-  const patchProfiles = useCallback(
-    async (value: Partial<IProfilesConfig>) => {
-      try {
-        const result = await mutate(() => patchProfilesConfig(value), {
-          id: 'patch-profiles-config',
-          onFulfilled: (outcome) => {
-            if (outcome.status === 'valid') {
-              void setCacheData<IProfilesConfig>(profilesQueryKey, (current) =>
-                current ? { ...current, ...value } : current,
-              )
-            }
-          },
-        })
-
-        if (!result.ok) {
-          // Backend Busy keeps local state untouched, as before.
-          return result.value
-        }
-        const outcome = result.value
-        if (outcome.status !== 'valid' && outcome.status !== 'busy') {
-          await mutateProfiles()
-        }
-        return outcome
-      } catch (error) {
-        await mutateProfiles()
-        throw error
-      }
-    },
-    [mutateProfiles],
-  )
-
   const patchCurrent = useCallback(
-    async (value: Partial<IProfileItem>) => {
+    async (value: ProfilePatch) => {
       if (profiles?.current) {
         const uid = profiles.current
         await mutate(() => patchProfile(uid, value), {
@@ -93,7 +54,6 @@ export const useProfiles = () => {
   return {
     profiles,
     current: profiles?.items?.find((p) => p && p.uid === profiles.current),
-    patchProfiles,
     patchCurrent,
     mutateProfiles,
     // 新增故障检测状态

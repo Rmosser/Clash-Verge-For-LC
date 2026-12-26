@@ -1,0 +1,3448 @@
+diff --git a/src/components/connection/connection-rule-dialog.tsx b/src/components/connection/connection-rule-dialog.tsx
+index 7839041..7140b37 100644
+--- a/src/components/connection/connection-rule-dialog.tsx
++++ b/src/components/connection/connection-rule-dialog.tsx
+@@ -207,7 +207,7 @@ export function ConnectionRuleDialog({
+           const content = await readProfileFile(target.rulesUid)
+           const updated = saveConnectionRule(content, condition, policy)
+           await checkProfile()
+-          return saveProfileFile(target.rulesUid, updated)
++          return saveProfileFile(target.rulesUid, updated, content, true)
+         },
+         { id: `save-profile-file:${target.rulesUid}`, errorNotice: false },
+       )
+diff --git a/src/components/home/proxy-tun-card.tsx b/src/components/home/proxy-tun-card.tsx
+index a9dfc14..41da679 100644
+--- a/src/components/home/proxy-tun-card.tsx
++++ b/src/components/home/proxy-tun-card.tsx
+@@ -144,7 +144,7 @@ export const ProxyTunCard: FC = () => {
+   const { verge } = useVerge()
+   const { isTunModeAvailable } = useSystemState()
+   // Display the observed OS state, not the requested configuration.
+-  const { indicator: systemProxyIndicator } = useSystemProxyState()
++  const { indicator: systemProxyIndicator, systemProxyDisabled, systemProxyDisabledReason } = useSystemProxyState()
+ 
+   const { enable_tun_mode } = verge ?? {}
+ 
+@@ -165,7 +165,7 @@ export const ProxyTunCard: FC = () => {
+   const tabDescription = useMemo(() => {
+     if (activeTab === 'system') {
+       return {
+-        text: systemProxyIndicator
++        text: systemProxyDisabled ? systemProxyDisabledReason : systemProxyIndicator
+           ? t('home.components.proxyTun.status.systemProxyEnabled')
+           : t('home.components.proxyTun.status.systemProxyDisabled'),
+         tooltip: t('home.components.proxyTun.tooltips.systemProxy'),
+@@ -180,7 +180,7 @@ export const ProxyTunCard: FC = () => {
+         tooltip: t('home.components.proxyTun.tooltips.tunMode'),
+       }
+     }
+-  }, [activeTab, systemProxyIndicator, enable_tun_mode, isTunModeAvailable, t])
++  }, [activeTab, systemProxyIndicator, systemProxyDisabled, systemProxyDisabledReason, enable_tun_mode, isTunModeAvailable, t])
+ 
+   return (
+     <Box sx={{ display: 'flex', flexDirection: 'column', width: '100%' }}>
+diff --git a/src/components/profile/grouped-virtual-list.tsx b/src/components/profile/grouped-virtual-list.tsx
+index f705d44..f7be487 100644
+--- a/src/components/profile/grouped-virtual-list.tsx
++++ b/src/components/profile/grouped-virtual-list.tsx
+@@ -20,7 +20,7 @@ export interface GroupedVirtualItem<T> {
+   item: T
+ }
+ 
+-// eslint-disable-next-line react-refresh/only-export-components
++
+ export function buildGroupedItems<T>(
+   prepend: T[],
+   original: T[],
+diff --git a/src/components/profile/profile-more.tsx b/src/components/profile/profile-more.tsx
+index 31a49d5..f45328b 100644
+--- a/src/components/profile/profile-more.tsx
++++ b/src/components/profile/profile-more.tsx
+@@ -31,7 +31,7 @@ interface Props {
+ const EMPTY_LOG_INFO: [string, string][] = []
+ 
+ // Default global extend script content (mirrors `ITEM_SCRIPT` in
+-// src-tauri/src/utils/tmpl.rs).
++// The profile template is normalized by the Verge API.
+ const DEFAULT_SCRIPT = `// Define main function (script entry)
+ 
+ function main(config, profileName) {
+diff --git a/src/components/profile/rules-editor-viewer.tsx b/src/components/profile/rules-editor-viewer.tsx
+index 9245862..d5a610b 100644
+--- a/src/components/profile/rules-editor-viewer.tsx
++++ b/src/components/profile/rules-editor-viewer.tsx
+@@ -470,9 +470,9 @@ export const RulesEditorViewer = (props: Props) => {
+ 
+   const fetchProfile = useCallback(async () => {
+     const data = await readProfileFile(profileUid) // 原配置文件
+-    const groupsData = await readProfileFile(groupsUid) // groups配置文件
+-    const mergeData = await readProfileFile(mergeUid) // merge配置文件
+-    const globalMergeData = await readProfileFile('Merge') // global merge配置文件
++    const groupsData = groupsUid ? await readProfileFile(groupsUid) : '{}' // groups配置文件
++    const mergeData = mergeUid ? await readProfileFile(mergeUid) : '{}' // merge配置文件
++    const globalMergeData = '{}' // WebPort has no desktop global merge file
+ 
+     const rulesObj = parseYamlSafe(data) as { rules: [] } | null
+ 
+@@ -572,13 +572,12 @@ export const RulesEditorViewer = (props: Props) => {
+ 
+   const handleSave = useLockFn(async () => {
+     try {
+-      const result = await mutate(() => saveProfileFile(property, currData), {
++      const result = await mutate(() => saveProfileFile(property, currData, prevData), {
+         id: `save-profile-file:${property}`,
+         errorNotice: false,
+       })
+       if (!(result.ok && result.value === true)) {
+-        await fetchContent()
+-        onClose()
++        showNotice.error('connections.ruleDialog.applyFailed')
+         return
+       }
+       showNotice.success('shared.feedback.notifications.saved')
+diff --git a/src/components/proxy/proxy-groups.tsx b/src/components/proxy/proxy-groups.tsx
+index d2c5690..60f5b81 100644
+--- a/src/components/proxy/proxy-groups.tsx
++++ b/src/components/proxy/proxy-groups.tsx
+@@ -24,6 +24,10 @@ import { useProxySelection } from '@/hooks/use-proxy-selection'
+ import { useVerge } from '@/hooks/use-verge'
+ import { useProxiesData, useSystemData } from '@/providers/app-data-context'
+ import delayManager from '@/services/delay'
++import {
++  getProxyScrollPosition,
++  saveProxyScrollPosition,
++} from '@/services/proxy-scroll-positions'
+ import {
+   isInteractableMember,
+   resolveMember,
+@@ -60,23 +64,6 @@ const ProxyGroupsChain = lazy(() =>
+   })),
+ )
+ 
+-const SCROLL_POSITIONS_KEY = 'proxy-scroll-positions'
+-type ScrollPositions = Record<string, number>
+-let scrollPositionsCache: ScrollPositions | undefined
+-
+-// Scroll handling runs per frame and is throttled to 500ms writes; keep the
+-// parsed object so saves do not re-read and re-parse localStorage each time.
+-const readScrollPositions = (): ScrollPositions | undefined => {
+-  if (scrollPositionsCache) return scrollPositionsCache
+-  try {
+-    const raw = localStorage.getItem(SCROLL_POSITIONS_KEY)
+-    if (raw) scrollPositionsCache = JSON.parse(raw) as ScrollPositions
+-  } catch (e) {
+-    console.error('Error restoring scroll position:', e)
+-  }
+-  return scrollPositionsCache
+-}
+-
+ function useStableCallback<T extends (...args: any[]) => any>(fn: T): T {
+   const ref = useRef(fn)
+   ref.current = fn
+@@ -167,28 +154,15 @@ function useProxyRenderState(
+ 
+   const saveScrollPosition = useCallback(
+     (scrollTop: number) => {
+-      const scrollPositions = readScrollPositions() ?? {}
+-      scrollPositions[scrollPositionKey] = scrollTop
+-      scrollPositionsCache = scrollPositions
+-      try {
+-        localStorage.setItem(
+-          SCROLL_POSITIONS_KEY,
+-          JSON.stringify(scrollPositions),
+-        )
+-      } catch (e) {
+-        console.error('Error saving scroll position:', e)
+-      }
++      saveProxyScrollPosition(scrollPositionKey, scrollTop)
+     },
+     [scrollPositionKey],
+   )
+ 
+-  const getScrollPosition = useCallback(() => {
+-    const savedPositions = readScrollPositions()
+-    if (savedPositions) {
+-      const savedPosition = savedPositions[scrollPositionKey]
+-      return savedPosition ?? 0
+-    }
+-  }, [scrollPositionKey])
++  const getScrollPosition = useCallback(
++    () => getProxyScrollPosition(scrollPositionKey),
++    [scrollPositionKey],
++  )
+ 
+   return {
+     verge,
+diff --git a/src/components/rule/provider-button.tsx b/src/components/rule/provider-button.tsx
+index d0f0eb1..5fd3320 100644
+--- a/src/components/rule/provider-button.tsx
++++ b/src/components/rule/provider-button.tsx
+@@ -242,12 +242,12 @@ export const ProviderButton = () => {
+                         <TypeBox component="span">
+                           {typeof provider.vehicleType === 'string'
+                             ? provider.vehicleType
+-                            : provider.vehicleType.Unknown}
++                            : 'Unknown'}
+                         </TypeBox>
+                         <TypeBox component="span">
+                           {typeof provider.behavior === 'string'
+                             ? provider.behavior
+-                            : provider.behavior.Unknown}
++                            : 'Unknown'}
+                         </TypeBox>
+                       </Box>
+                     }
+diff --git a/src/components/rule/rule-item.tsx b/src/components/rule/rule-item.tsx
+index 12c283c..34c7e55 100644
+--- a/src/components/rule/rule-item.tsx
++++ b/src/components/rule/rule-item.tsx
+@@ -55,7 +55,7 @@ const RuleItem = (props: Props) => {
+           color="text.secondary"
+           sx={{ mr: 3, minWidth: 120, display: 'inline-block' }}
+         >
+-          {typeof value.type === 'string' ? value.type : value.type.Unknown}
++          {typeof value.type === 'string' ? value.type : 'Unknown'}
+         </Typography>
+ 
+         <Typography
+diff --git a/src/components/setting/mods/backup-config-viewer.tsx b/src/components/setting/mods/backup-config-viewer.tsx
+index 52fc11f..99bd705 100644
+--- a/src/components/setting/mods/backup-config-viewer.tsx
++++ b/src/components/setting/mods/backup-config-viewer.tsx
+@@ -10,6 +10,7 @@ import { mutate } from '@/services/mutate'
+ import { errorDetail, showNotice } from '@/services/notice-service'
+ import {
+   buildWebdavSignature,
++  clearWebdavStatus,
+   getWebdavStatus,
+   setWebdavStatus,
+ } from '@/services/webdav-status'
+@@ -124,7 +125,7 @@ export const BackupConfigViewer = memo(
+               }
+             : current,
+         )
+-        setWebdavStatus(signature, 'unknown')
++        clearWebdavStatus()
+         showNotice.success('settings.modals.backup.messages.webdavConfigSaved')
+         if (!isClearing) await onSaveSuccess(signature)
+       } catch (error) {
+diff --git a/src/components/setting/mods/clash-port-viewer.tsx b/src/components/setting/mods/clash-port-viewer.tsx
+index efb561a..ee30423 100644
+--- a/src/components/setting/mods/clash-port-viewer.tsx
++++ b/src/components/setting/mods/clash-port-viewer.tsx
+@@ -178,6 +178,7 @@ export const ClashPortViewer = forwardRef<ClashPortViewerRef>((_, ref) => {
+     async (settings: ProxyPortSettings) =>
+       mutate(() => saveProxyPorts(settings), {
+         id: 'save-proxy-ports',
++        revalidate: [['getVergeConfig'], ['getClashInfo'], ['getRuntimeConfig']],
+         errorNotice: false,
+       }),
+     {
+diff --git a/src/components/setting/mods/dns-viewer.tsx b/src/components/setting/mods/dns-viewer.tsx
+index 3271628..edeba0c 100644
+--- a/src/components/setting/mods/dns-viewer.tsx
++++ b/src/components/setting/mods/dns-viewer.tsx
+@@ -1,3 +1,6 @@
++import { webDnsScope } from '@root/browser/dns-config'
++import { isLzcWebRuntime } from '@root/browser/runtime'
++import { readOptionalDnsString, assignOptionalDnsString } from '@root/browser/dns-config'
+ import { RestartAltRounded } from '@mui/icons-material'
+ import {
+   Alert,
+@@ -319,11 +322,14 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
+   const { mutateClash } = useClash()
+   const { verge } = useVerge()
+   const { current: currentProfile } = useProfiles()
+-  const dnsEnabled = currentProfile
+-    ? (verge?.profile_dns_settings?.[currentProfile.uid!]?.enabled ??
+-      verge?.enable_dns_settings ??
+-      false)
+-    : false
++  const webDns = isLzcWebRuntime()
++  const dnsEnabled = webDns
++    ? !!verge?.enable_dns_settings
++    : currentProfile
++      ? (verge?.profile_dns_settings?.[currentProfile.uid!]?.enabled ??
++        verge?.enable_dns_settings ??
++        false)
++      : false
+   const themeMode = useThemeMode()
+ 
+   const [open, setOpen] = useState(false)
+@@ -363,6 +369,9 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
+       if (legacy) Object.assign(next, changes)
+       else next.dns = { ...originalDns, ...changes }
+     }
++    if (values.fakeIpRange6 !== initial.fakeIpRange6) {
++      assignOptionalDnsString(legacy ? next : next.dns, 'fake-ip-range6', values.fakeIpRange6)
++    }
+     if (!isEqual(parseHosts(values.hosts), parseHosts(initial.hosts))) {
+       next.hosts = parseHosts(values.hosts)
+     }
+@@ -395,7 +404,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
+       fakeIpRange:
+         dnsConfig['fake-ip-range'] ?? DEFAULT_DNS_CONFIG['fake-ip-range'],
+       fakeIpRange6:
+-        dnsConfig['fake-ip-range6'] ?? DEFAULT_DNS_CONFIG['fake-ip-range6'],
++        readOptionalDnsString(dnsConfig['fake-ip-range6']),
+       fakeIpFilterMode: validFakeIpFilterMode,
+       preferH3: dnsConfig['prefer-h3'] ?? DEFAULT_DNS_CONFIG['prefer-h3'],
+       respectRules:
+@@ -666,7 +675,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
+         </Typography>
+       )}
+       <Alert severity="info" sx={{ mb: 2 }}>
+-        {t('settings.modals.dns.dialog.profileScope')}
++        {webDns ? webDnsScope : t('settings.modals.dns.dialog.profileScope')}
+       </Alert>
+       <Typography
+         variant="body2"
+diff --git a/src/components/setting/mods/sysproxy-viewer.tsx b/src/components/setting/mods/sysproxy-viewer.tsx
+index 682d6d5..c67a566 100644
+--- a/src/components/setting/mods/sysproxy-viewer.tsx
++++ b/src/components/setting/mods/sysproxy-viewer.tsx
+@@ -161,7 +161,7 @@ const SysproxyViewerDialog = ({
+   const { verge, patchVerge, mutateVerge } = useVerge()
+   const [hostOptions, setHostOptions] = useState<string[]>([])
+ 
+-  const { indicator: isProxyReallyEnabled, invalidateProxyState } =
++  const { indicator: isProxyReallyEnabled, invalidateProxyState, systemProxyDisabled, systemProxyDisabledReason } =
+     useSystemProxyState()
+ 
+   const {
+@@ -286,6 +286,7 @@ const SysproxyViewerDialog = ({
+   }, [])
+ 
+   const onSave = useLockFn(async () => {
++    if (systemProxyDisabled) return
+     if (value.duration < 1) {
+       showNotice.error('settings.modals.sysproxy.messages.durationTooShort')
+       return
+@@ -397,10 +398,10 @@ const SysproxyViewerDialog = ({
+       onCancel={onClose}
+       onOk={onSave}
+       loading={saving}
+-      disableOk={saving}
++      disableOk={saving || systemProxyDisabled}
+     >
+       <span data-settings-dialog="sysproxy-viewer" />
+-      <List>
++      {systemProxyDisabled ? <p>{systemProxyDisabledReason}</p> : <List>
+         <Box data-setting-target="sysproxy-status" tabIndex={-1}>
+           <BaseFieldset
+             label={t('settings.modals.sysproxy.fieldsets.currentStatus')}
+@@ -657,7 +658,7 @@ const SysproxyViewerDialog = ({
+             )}
+           </ListItem>
+         )}
+-      </List>
++      </List>}
+     </BaseDialog>
+   )
+ }
+diff --git a/src/components/setting/setting-clash.tsx b/src/components/setting/setting-clash.tsx
+index 8d4b2d9..a8d219d 100644
+--- a/src/components/setting/setting-clash.tsx
++++ b/src/components/setting/setting-clash.tsx
+@@ -1,3 +1,5 @@
++import { webDnsScope } from '@root/browser/dns-config'
++import { isLzcWebRuntime } from '@root/browser/runtime'
+ import { LanRounded, SettingsRounded } from '@mui/icons-material'
+ import { MenuItem, Select, TextField, Typography } from '@mui/material'
+ import { useLockFn } from 'ahooks'
+@@ -45,11 +47,14 @@ const SettingClash = ({ onError }: Props) => {
+   const { clash, version, mutateClash, patchClash } = useClash()
+   const { verge, mutateVerge } = useVerge()
+   const { current: currentProfile } = useProfiles()
+-  const dnsEnabled = currentProfile
+-    ? (verge?.profile_dns_settings?.[currentProfile.uid!]?.enabled ??
+-      verge?.enable_dns_settings ??
+-      false)
+-    : false
++  const webDns = isLzcWebRuntime()
++  const dnsEnabled = webDns
++    ? !!verge?.enable_dns_settings
++    : currentProfile
++      ? (verge?.profile_dns_settings?.[currentProfile.uid!]?.enabled ??
++        verge?.enable_dns_settings ??
++        false)
++      : false
+   const displayedMixedPort = useDisplayedMixedPort()
+   const [, setClashLog] = useClashLog()
+ 
+@@ -196,7 +201,7 @@ const SettingClash = ({ onError }: Props) => {
+               onClick={() => dnsRef.current?.open()}
+             />
+             <TooltipIcon
+-              title={t('settings.modals.dns.dialog.profileScope')}
++              title={webDns ? webDnsScope : t('settings.modals.dns.dialog.profileScope')}
+               sx={{ opacity: '0.7' }}
+             />
+           </>
+@@ -205,7 +210,7 @@ const SettingClash = ({ onError }: Props) => {
+         <Switch
+           edge="end"
+           checked={dnsEnabled}
+-          disabled={!currentProfile || dnsUpdating || dnsConfirmation !== null}
++          disabled={webDns || !currentProfile || dnsUpdating || dnsConfirmation !== null}
+           onChange={(_, checked) => handleDnsToggle(checked)}
+         />
+       </SettingItem>
+diff --git a/src/components/shared/proxy-control-switches.tsx b/src/components/shared/proxy-control-switches.tsx
+index 844d320..f6ea326 100644
+--- a/src/components/shared/proxy-control-switches.tsx
++++ b/src/components/shared/proxy-control-switches.tsx
+@@ -1,3 +1,4 @@
++import { isLzcWebRuntime } from '@root/browser/runtime'
+ import {
+   DeleteForeverRounded,
+   PauseCircleOutlineRounded,
+@@ -135,11 +136,11 @@ const ProxyControlSwitches = ({
+   const { t } = useTranslation()
+   const { verge, mutateVerge, patchVerge } = useVerge()
+   const { uninstallServiceAndStartSidecar } = useServiceUninstaller()
+-  const { indicator: systemProxyIndicator, toggleSystemProxy } =
++  const { indicator: systemProxyIndicator, toggleSystemProxy, systemProxyDisabled, systemProxyDisabledReason } =
+     useSystemProxyState()
+   const { runState, isTunModeAvailable, isLoading } = useSystemState()
+   // Offer to uninstall only a service that is actually there and working.
+-  const isServiceInstallReady = runState.serviceUsable
++  const isServiceInstallReady = runState.serviceUsable && !isLzcWebRuntime()
+ 
+   const sysproxyRef = useRef<DialogRef>(null)
+   const tunRef = useRef<DialogRef>(null)
+@@ -185,7 +186,8 @@ const ProxyControlSwitches = ({
+         <SwitchRow
+           label={t('settings.sections.proxyControl.fields.systemProxy')}
+           active={systemProxyIndicator}
+-          infoTitle={t('settings.sections.proxyControl.tooltips.systemProxy')}
++          disabled={systemProxyDisabled}
++          infoTitle={systemProxyDisabled ? systemProxyDisabledReason : t('settings.sections.proxyControl.tooltips.systemProxy')}
+           onInfoClick={() => sysproxyRef.current?.open()}
+           onToggle={handleSystemProxyToggle}
+           onError={onError}
+@@ -197,6 +199,7 @@ const ProxyControlSwitches = ({
+         <SwitchRow
+           label={t('settings.sections.proxyControl.fields.tunMode')}
+           active={(enable_tun_mode && isTunModeAvailable) || false}
++          disabled={isLzcWebRuntime()}
+           infoTitle={t('settings.sections.proxyControl.tooltips.tunMode')}
+           onInfoClick={() => tunRef.current?.open()}
+           onToggle={handleTunToggle}
+diff --git a/src/hooks/system-proxy-lock.test.ts b/src/hooks/system-proxy-lock.test.ts
+new file mode 100644
+index 0000000..177436c
+--- /dev/null
++++ b/src/hooks/system-proxy-lock.test.ts
+@@ -0,0 +1,44 @@
++import { describe, expect, it } from "vitest";
++
++import { resolveSystemProxyLockState } from "./system-proxy-lock";
++
++describe("resolveSystemProxyLockState", () => {
++  it("disables system proxy with policy reason when policy is disabled and tun is off", () => {
++    const result = resolveSystemProxyLockState({
++      policy: { mode: "disabled", reason: "policy disabled" },
++      tunEnabled: false,
++      tunReason: "tun reason",
++    });
++
++    expect(result).toEqual({
++      systemProxyDisabled: true,
++      systemProxyDisabledReason: "policy disabled",
++    });
++  });
++
++  it("disables system proxy with tun reason when policy is enabled and tun is on", () => {
++    const result = resolveSystemProxyLockState({
++      policy: { mode: "enabled", reason: "policy enabled" },
++      tunEnabled: true,
++      tunReason: "tun reason",
++    });
++
++    expect(result).toEqual({
++      systemProxyDisabled: true,
++      systemProxyDisabledReason: "tun reason",
++    });
++  });
++
++  it("prioritizes tun reason over policy reason when both policy-disabled and tun-enabled", () => {
++    const result = resolveSystemProxyLockState({
++      policy: { mode: "disabled", reason: "policy disabled" },
++      tunEnabled: true,
++      tunReason: "tun reason",
++    });
++
++    expect(result).toEqual({
++      systemProxyDisabled: true,
++      systemProxyDisabledReason: "tun reason",
++    });
++  });
++});
+diff --git a/src/hooks/system-proxy-lock.ts b/src/hooks/system-proxy-lock.ts
+new file mode 100644
+index 0000000..7ca4017
+--- /dev/null
++++ b/src/hooks/system-proxy-lock.ts
+@@ -0,0 +1,37 @@
++import type { WebActionPolicy } from "@root/browser/runtime";
++
++interface ResolveSystemProxyLockStateParams {
++  policy: WebActionPolicy;
++  tunEnabled: boolean;
++  tunReason: string;
++}
++
++interface SystemProxyLockState {
++  systemProxyDisabled: boolean;
++  systemProxyDisabledReason: string;
++}
++
++export const resolveSystemProxyLockState = ({
++  policy,
++  tunEnabled,
++  tunReason,
++}: ResolveSystemProxyLockStateParams): SystemProxyLockState => {
++  if (tunEnabled) {
++    return {
++      systemProxyDisabled: true,
++      systemProxyDisabledReason: tunReason || policy.reason,
++    };
++  }
++
++  if (policy.mode !== "enabled") {
++    return {
++      systemProxyDisabled: true,
++      systemProxyDisabledReason: policy.reason,
++    };
++  }
++
++  return {
++    systemProxyDisabled: false,
++    systemProxyDisabledReason: "",
++  };
++};
+diff --git a/src/hooks/use-connection-data.test.ts b/src/hooks/use-connection-data.test.ts
+new file mode 100644
+index 0000000..7af82b1
+--- /dev/null
++++ b/src/hooks/use-connection-data.test.ts
+@@ -0,0 +1,82 @@
++import { describe, expect, it } from 'vitest'
++
++import { parseConnectionsPayload } from './use-connection-data'
++
++const validConnection = {
++  id: 'connection-1',
++  metadata: {
++    network: 'tcp',
++    type: 'HTTP',
++    host: 'example.test',
++    sourceIP: '127.0.0.1',
++    sourcePort: '12345',
++    destinationPort: '443',
++  },
++  upload: 12,
++  download: 34,
++  start: '2026-08-31T00:00:00Z',
++  chains: ['Proxy'],
++  rule: 'MATCH',
++  rulePayload: 'Proxy',
++}
++
++describe('Mihomo connections websocket payload parser', () => {
++  it('accepts a complete snapshot', () => {
++    expect(
++      parseConnectionsPayload({
++        uploadTotal: 12,
++        downloadTotal: 34,
++        connections: [validConnection],
++      }),
++    ).toEqual({
++      uploadTotal: 12,
++      downloadTotal: 34,
++      connections: [validConnection],
++    })
++  })
++
++  it('rejects malformed rows and invalid counters before merging', () => {
++    const snapshot = {
++      uploadTotal: 12,
++      downloadTotal: 34,
++      connections: [validConnection],
++    }
++
++    expect(parseConnectionsPayload({ ...snapshot, connections: [null] })).toBeNull()
++    expect(
++      parseConnectionsPayload({
++        ...snapshot,
++        connections: [{ ...validConnection, metadata: null }],
++      }),
++    ).toBeNull()
++    expect(parseConnectionsPayload({ ...snapshot, uploadTotal: Number.NaN })).toBeNull()
++    expect(parseConnectionsPayload({ ...snapshot, uploadTotal: -1 })).toBeNull()
++    expect(parseConnectionsPayload({ ...snapshot, downloadTotal: -1 })).toBeNull()
++    expect(
++      parseConnectionsPayload({
++        ...snapshot,
++        connections: [{ ...validConnection, upload: -1 }],
++      }),
++    ).toBeNull()
++    expect(
++      parseConnectionsPayload({
++        ...snapshot,
++        connections: [{ ...validConnection, download: -1 }],
++      }),
++    ).toBeNull()
++    expect(parseConnectionsPayload({ ...snapshot, uploadTotal: 0.5 })).toBeNull()
++    expect(parseConnectionsPayload({ ...snapshot, downloadTotal: 0.5 })).toBeNull()
++    expect(
++      parseConnectionsPayload({
++        ...snapshot,
++        connections: [{ ...validConnection, upload: 1.25 }],
++      }),
++    ).toBeNull()
++    expect(
++      parseConnectionsPayload({
++        ...snapshot,
++        connections: [{ ...validConnection, download: 1.25 }],
++      }),
++    ).toBeNull()
++  })
++})
+diff --git a/src/hooks/use-connection-data.ts b/src/hooks/use-connection-data.ts
+index 1bcdc86..af3dc4f 100644
+--- a/src/hooks/use-connection-data.ts
++++ b/src/hooks/use-connection-data.ts
+@@ -17,6 +17,85 @@ const initConnData: ConnectionMonitorData = {
+   closedConnections: [],
+ }
+ 
++const isRecord = (value: unknown): value is Record<string, unknown> =>
++  typeof value === 'object' && value !== null && !Array.isArray(value)
++
++const isNonNegativeFiniteNumber = (value: unknown): value is number =>
++  typeof value === 'number' &&
++  Number.isFinite(value) &&
++  Number.isInteger(value) &&
++  value >= 0
++
++const isString = (value: unknown): value is string => typeof value === 'string'
++
++const isStringArray = (value: unknown): value is string[] =>
++  Array.isArray(value) && value.every(isString)
++
++const isConnectionMetadata = (
++  value: unknown,
++): value is IConnectionsItem['metadata'] => {
++  if (!isRecord(value)) return false
++
++  const requiredKeys = [
++    'network',
++    'type',
++    'host',
++    'sourceIP',
++    'sourcePort',
++    'destinationPort',
++  ]
++  if (!requiredKeys.every((key) => isString(value[key]))) return false
++
++  const optionalKeys = [
++    'destinationIP',
++    'remoteDestination',
++    'process',
++    'processPath',
++  ]
++  return optionalKeys.every(
++    (key) => value[key] === undefined || isString(value[key]),
++  )
++}
++
++const isConnectionItem = (value: unknown): value is IConnectionsItem => {
++  if (!isRecord(value)) return false
++
++  return (
++    isString(value.id) &&
++    value.id.length > 0 &&
++    isConnectionMetadata(value.metadata) &&
++    isNonNegativeFiniteNumber(value.upload) &&
++    isNonNegativeFiniteNumber(value.download) &&
++    isString(value.start) &&
++    isStringArray(value.chains) &&
++    isString(value.rule) &&
++    isString(value.rulePayload)
++  )
++}
++
++export const parseConnectionsPayload = (
++  value: unknown,
++): IConnections | null => {
++  if (!isRecord(value)) return null
++  if (
++    !isNonNegativeFiniteNumber(value.downloadTotal) ||
++    !isNonNegativeFiniteNumber(value.uploadTotal)
++  ) {
++    return null
++  }
++
++  const connections = value.connections
++  if (!Array.isArray(connections) || !connections.every(isConnectionItem)) {
++    return null
++  }
++
++  return {
++    downloadTotal: value.downloadTotal,
++    uploadTotal: value.uploadTotal,
++    connections,
++  }
++}
++
+ interface ConnectionMonitorData {
+   uploadTotal: number
+   downloadTotal: number
+@@ -237,9 +316,15 @@ const mergeConnectionSummary = (
+ 
+ const flushPendingMessage = () => {
+   flushTimer = null
+-  const payload = pendingMessageData
++  const parsed = pendingMessageData
+   pendingMessageData = null
+-  if (!payload || connectionListeners.size === 0) return
++  if (!parsed || connectionListeners.size === 0) return
++
++  const payload = parseConnectionsPayload(parsed)
++  if (!payload) {
++    console.error('[Connections] Ignoring invalid websocket payload')
++    return
++  }
+ 
+   lastFlushAt = Date.now()
+ 
+diff --git a/src/hooks/use-system-proxy-state.ts b/src/hooks/use-system-proxy-state.ts
+index 9c169ac..7f966b0 100644
+--- a/src/hooks/use-system-proxy-state.ts
++++ b/src/hooks/use-system-proxy-state.ts
+@@ -1,3 +1,5 @@
++import { getWebActionPolicy } from '@root/browser/runtime'
++import { resolveSystemProxyLockState } from './system-proxy-lock'
+ import { useRef } from 'react'
+ import { closeAllConnections } from 'tauri-plugin-mihomo-api'
+ 
+@@ -33,7 +35,12 @@ export const useSystemProxyState = () => {
+ 
+   const { proxy_auto_config, proxy_host } = verge ?? {}
+ 
+-  const indicator = (() => {
++  const lock = resolveSystemProxyLockState({
++    policy: getWebActionPolicy('systemProxy'),
++    tunEnabled: false,
++    tunReason: '',
++  })
++  const indicator = !lock.systemProxyDisabled && (() => {
+     const host = proxy_host || '127.0.0.1'
+     if (proxy_auto_config) {
+       if (!autoproxy?.enable) return false
+@@ -54,6 +61,7 @@ export const useSystemProxyState = () => {
+   vergeRef.current = verge
+ 
+   const toggleSystemProxy = async (enabled: boolean) => {
++    if (lock.systemProxyDisabled) throw new Error(lock.systemProxyDisabledReason)
+     // Roll failed optimistic writes back to the latest confirmed state.
+     let confirmed = vergeRef.current?.enable_system_proxy ?? false
+     mutateVerge((prev) =>
+@@ -121,6 +129,7 @@ export const useSystemProxyState = () => {
+     revalidateQueries([['getSystemProxy'], ['getAutoProxy']])
+ 
+   return {
++    ...lock,
+     indicator,
+     toggleSystemProxy,
+     invalidateProxyState,
+diff --git a/src/locales/en/profiles.json b/src/locales/en/profiles.json
+index cfccf1e..5ac1043 100644
+--- a/src/locales/en/profiles.json
++++ b/src/locales/en/profiles.json
+@@ -29,6 +29,7 @@
+       "errors": {
+         "invalidUrl": "Invalid profile URL. Please enter a URL starting with http:// or https://",
+         "onlyYaml": "Only YAML Files Supported",
++        "sameBoxDirectYamlRequired": "For same-box imports, use the SubHub direct YAML export URL instead of a login-protected app page",
+         "createFailed": "Failed to create profile",
+         "deleteFailed": "Failed to delete profile",
+         "enhanceFailed": "Failed to reactivate profiles",
+@@ -40,8 +41,22 @@
+         "updateFailed": "Failed to update profile"
+       },
+       "notifications": {
++        "importStageFetching": "Fetching remote subscription...",
++        "importStageValidating": "Validating subscription payload...",
++        "importStageApplying": "Applying runtime configuration...",
++        "importStageWaitingNodes": "Configuration applied, waiting for proxy nodes...",
+         "importRetry": "Import failed, retrying with Clash proxy...",
+         "importFail": "Import failed even with Clash proxy",
++        "importSameBoxSubHubHint": "Detected a same-box SubHub lazycat subscription URL. This flow does not reuse your current browser login state. If the box times out while re-fetching large YAML via *.heiyu.space, switch to a direct no-login export URL or download the YAML first.",
++        "importSameBoxSubHubFail": "Same-box SubHub lazycat import failed. Re-fetching large YAML through *.heiyu.space can time out on the microserver. Use a direct no-login export URL or download the YAML locally and import the file.",
++        "importFailedTimeout": "Subscription fetch timed out. Retry later or import a local YAML file.",
++        "importFailedNetwork": "Subscription fetch failed due to network issues. Check connectivity or import a local YAML file.",
++        "importFailedHttp": "Subscription URL returned an unexpected HTTP status. Verify URL and permissions.",
++        "importFailedHtmlLogin": "Subscription URL returned an HTML/login page. Use a direct YAML download URL.",
++        "importFailedInvalidContent": "Subscription content is invalid or missing required sections (proxy-groups/rules/proxies).",
++        "importFailedApply": "Subscription was saved, but applying runtime config failed. Check logs and retry.",
++        "importNodesTimeout": "Subscription applied, but proxy nodes were not ready in time. Check provider URLs or refresh later.",
++        "importSavedNotActive": "Profile {{name}} imported (not active yet; switch profile to apply)",
+         "importNeedsRefresh": "Profile imported but may need manual refresh",
+         "importSuccess": "Profile imported successfully, please restart if not visible",
+         "profileSwitched": "Profile Switched",
+diff --git a/src/locales/zh/profiles.json b/src/locales/zh/profiles.json
+index 65c5887..5375b5d 100644
+--- a/src/locales/zh/profiles.json
++++ b/src/locales/zh/profiles.json
+@@ -29,6 +29,7 @@
+       "errors": {
+         "invalidUrl": "无效的订阅链接，请输入以 http:// 或 https:// 开头的地址",
+         "onlyYaml": "仅支持 YAML 文件",
++        "sameBoxDirectYamlRequired": "同机场景请使用 SubHub 直出 YAML 订阅链接，不要使用需要登录的页面地址",
+         "createFailed": "创建订阅失败",
+         "deleteFailed": "删除订阅失败",
+         "enhanceFailed": "重新激活订阅失败",
+@@ -40,8 +41,22 @@
+         "updateFailed": "更新订阅失败"
+       },
+       "notifications": {
++        "importStageFetching": "正在拉取订阅内容...",
++        "importStageValidating": "正在校验订阅内容...",
++        "importStageApplying": "正在应用运行时配置...",
++        "importStageWaitingNodes": "配置已应用，正在等待节点就绪...",
+         "importRetry": "订阅导入失败，尝试使用 Clash 代理导入",
+         "importFail": "使用 Clash 代理导入订阅失败",
++        "importSameBoxSubHubHint": "检测到同机 SubHub lazycat 订阅链接。该链路不依赖当前浏览器登录态，若微服经 *.heiyu.space 回拉大订阅超时，请改用免登录直链或先下载 YAML 再导入。",
++        "importSameBoxSubHubFail": "同机 SubHub lazycat 订阅导入失败。当前微服经 *.heiyu.space 回拉大订阅容易超时；请改用免登录直链，或先在浏览器下载 YAML 后使用本地文件导入。",
++        "importFailedTimeout": "订阅拉取超时，请稍后重试或先下载 YAML 再本地导入。",
++        "importFailedNetwork": "订阅拉取网络失败，请检查网络或改用本地 YAML 导入。",
++        "importFailedHttp": "订阅链接返回异常 HTTP 状态，请检查链接与权限。",
++        "importFailedHtmlLogin": "订阅链接返回了登录页/HTML，请改用可直接下载 YAML 的订阅链接。",
++        "importFailedInvalidContent": "订阅内容格式无效或缺少关键段（proxy-groups/rules/proxies）。",
++        "importFailedApply": "订阅已写入，但应用到运行时失败，请查看日志后重试。",
++        "importNodesTimeout": "订阅已应用，但节点未在预期时间内就绪，请检查 provider 链接或稍后刷新。",
++        "importSavedNotActive": "订阅 {{name}} 已导入（当前未激活，切换后生效）",
+         "importNeedsRefresh": "订阅已导入，但可能需要手动刷新",
+         "importSuccess": "订阅已成功导入，如未显示请重启应用",
+         "profileSwitched": "订阅已切换",
+diff --git a/src/main.tsx b/src/main.tsx
+index baa37d8..10ba39a 100644
+--- a/src/main.tsx
++++ b/src/main.tsx
+@@ -7,9 +7,17 @@ import { RouterProvider } from 'react-router'
+ import { SWRConfig } from 'swr'
+ import { MihomoWebSocket } from 'tauri-plugin-mihomo-api'
+ 
++import {
++  assessRuntimeContract,
++  getRuntimeInfo,
++  isRuntimeInfo,
++  persistRuntimeAssessment,
++  vergeJson,
++  type RuntimeContractAssessment,
++  type RuntimeInfo,
++} from '@root/browser/runtime'
+ import { BaseErrorBoundary } from './components/base'
+ import { router } from './pages/_routers'
+-import { preloadHomePageCards } from './pages/home'
+ import { AppDataProvider } from './providers/app-data-provider'
+ import { WindowProvider } from './providers/window'
+ import { FALLBACK_LANGUAGE, initializeLanguage } from './services/i18n'
+@@ -36,7 +44,61 @@ if (!container) {
+ 
+ disableWebViewShortcuts()
+ 
+-const initializeApp = (initialThemeMode: 'light' | 'dark') => {
++const RuntimeContractGate = ({
++  assessment,
++  children,
++}: {
++  assessment: RuntimeContractAssessment | null
++  children: React.ReactNode
++}) => {
++  if (assessment?.status === 'blocked') {
++    return (
++      <div
++        role="alert"
++        style={{
++          alignItems: 'center',
++          background: '#181a1b',
++          color: '#fff',
++          display: 'flex',
++          flexDirection: 'column',
++          gap: '12px',
++          justifyContent: 'center',
++          minHeight: '100vh',
++          padding: '24px',
++          textAlign: 'center',
++        }}
++      >
++        <strong>Clash Verge WebPort 无法安全启动</strong>
++        <span>{assessment.reason ?? '运行时契约校验失败。'}</span>
++      </div>
++    )
++  }
++  return children
++}
++
++const loadRuntimeAssessment = async (): Promise<RuntimeContractAssessment | null> => {
++  if (!window.__LZCAPP_MIHOMO__) return null
++
++  try {
++    const configured = getRuntimeInfo()
++    const actual = isRuntimeInfo(configured)
++      ? configured
++      : await vergeJson<RuntimeInfo>('/runtime-info')
++    const assessment = assessRuntimeContract(actual)
++    persistRuntimeAssessment(assessment)
++    return assessment
++  } catch (error) {
++    console.error('[main.tsx] Runtime contract probe failed:', error)
++    const assessment = assessRuntimeContract(null)
++    persistRuntimeAssessment(assessment)
++    return assessment
++  }
++}
++
++const initializeApp = (
++  initialThemeMode: 'light' | 'dark',
++  runtimeAssessment: RuntimeContractAssessment | null,
++) => {
+   const root = createRoot(container)
+   root.render(
+     <React.StrictMode>
+@@ -44,13 +106,15 @@ const initializeApp = (initialThemeMode: 'light' | 'dark') => {
+         <AppStoreProvider>
+           <UpdateStateProvider>
+             <BaseErrorBoundary>
+-              <SWRConfig value={swrConfig}>
++              <RuntimeContractGate assessment={runtimeAssessment}>
++                <SWRConfig value={swrConfig}>
+                 <WindowProvider>
+                   <AppDataProvider>
+                     <RouterProvider router={router} />
+                   </AppDataProvider>
+                 </WindowProvider>
+-              </SWRConfig>
++                </SWRConfig>
++              </RuntimeContractGate>
+             </BaseErrorBoundary>
+           </UpdateStateProvider>
+         </AppStoreProvider>
+@@ -60,11 +124,9 @@ const initializeApp = (initialThemeMode: 'light' | 'dark') => {
+ }
+ 
+ const bootstrap = async () => {
+-  const appDataPromise = preloadAppData()
+-  void preloadHomePageCards()
+-
+-  const { initialThemeMode } = await appDataPromise
+-  initializeApp(initialThemeMode)
++  const { initialThemeMode } = await preloadAppData()
++  const runtimeAssessment = await loadRuntimeAssessment()
++  initializeApp(initialThemeMode, runtimeAssessment)
+ }
+ 
+ bootstrap().catch((error) => {
+@@ -80,7 +142,9 @@ bootstrap().catch((error) => {
+       )
+     })
+     .finally(() => {
+-      initializeApp(resolveThemeMode(getPreloadConfig()))
++      void loadRuntimeAssessment().then((runtimeAssessment) => {
++        initializeApp(resolveThemeMode(getPreloadConfig()), runtimeAssessment)
++      })
+     })
+ })
+ 
+diff --git a/src/pages/_layout.tsx b/src/pages/_layout.tsx
+index 72ddc46..84312d4 100644
+--- a/src/pages/_layout.tsx
++++ b/src/pages/_layout.tsx
+@@ -1,4 +1,6 @@
+-import { Paper, ThemeProvider } from '@mui/material'
++import { RuntimeAlertBanner } from '@root/browser/runtime-alert-banner'
++import { getRuntimeContractWarning } from '@root/browser/runtime'
++import { Alert, Paper, ThemeProvider } from '@mui/material'
+ import dayjs from 'dayjs'
+ import relativeTime from 'dayjs/plugin/relativeTime'
+ import { useCallback, useEffect, useMemo } from 'react'
+@@ -80,6 +82,7 @@ const resolveDayjsLocale = (language: string) => {
+ const OS = getSystem()
+ 
+ const Layout = () => {
++  const warning = getRuntimeContractWarning()
+   const mode = useThemeMode()
+   const isDark = mode !== 'light'
+   const { theme } = useCustomTheme()
+@@ -148,6 +151,8 @@ const Layout = () => {
+ 
+   return (
+     <ThemeProvider theme={theme}>
++      <RuntimeAlertBanner />
++      {warning && <Alert severity="warning">{warning.message}</Alert>}
+       {/* 左侧底部窗口控制按钮 */}
+       <NoticeManager position={verge?.notice_position} />
+       <ServiceMigrationDialog />
+diff --git a/src/pages/home.tsx b/src/pages/home.tsx
+index 3937d4e..06f9b43 100644
+--- a/src/pages/home.tsx
++++ b/src/pages/home.tsx
+@@ -34,6 +34,8 @@ import { HomeProfileCard } from '@/components/home/home-profile-card'
+ import { ProxyTunCard } from '@/components/home/proxy-tun-card'
+ import { useProfiles } from '@/hooks/use-profiles'
+ import { useVerge } from '@/hooks/use-verge'
++
++import { getWebActionPolicy } from '@root/browser/runtime'
+ import { entry_lightweight_mode } from '@/services/cmds'
+ import { mutate } from '@/services/mutate'
+ import { showNotice } from '@/services/notice-service'
+@@ -62,7 +64,7 @@ const LazyClashInfoCard = lazy(preloadClashInfoCard)
+ const LazySystemInfoCard = lazy(preloadSystemInfoCard)
+ 
+ // Used by bootstrap to initiate optional card imports without blocking render.
+-// eslint-disable-next-line react-refresh/only-export-components
++
+ export const preloadHomePageCards = () =>
+   Promise.all([
+     preloadTestCard().catch(() => {}),
+@@ -234,6 +236,7 @@ const HomePage = () => {
+   const { t } = useTranslation()
+   const { verge } = useVerge()
+   const { current, mutateProfiles } = useProfiles()
++  const lightweightPolicy = getWebActionPolicy('lightweightMode')
+ 
+   // 设置弹窗的状态
+   const [settingsOpen, setSettingsOpen] = useState(false)
+@@ -336,6 +339,8 @@ const HomePage = () => {
+               }
+               size="small"
+               color="inherit"
++              disabled={lightweightPolicy.mode === 'disabled'}
++              aria-label={lightweightPolicy.reason}
+             >
+               <HistoryEduOutlined />
+             </IconButton>
+diff --git a/src/pages/profiles-import.ts b/src/pages/profiles-import.ts
+new file mode 100644
+index 0000000..d54eeb0
+--- /dev/null
++++ b/src/pages/profiles-import.ts
+@@ -0,0 +1,65 @@
++const RETRYABLE_IMPORT_ERROR_CODES = new Set([
++  "PROFILE_FETCH_TIMEOUT",
++  "PROFILE_FETCH_NETWORK_ERROR",
++  "PROFILE_FETCH_HTTP_ERROR",
++]);
++
++const READY_IGNORE_PROXY_NAMES = new Set(["DIRECT", "REJECT"]);
++
++export const shouldRetryImportWithSelfProxy = (code: string) =>
++  RETRYABLE_IMPORT_ERROR_CODES.has(code);
++
++export const resolveImportErrorNoticeKey = (
++  code: string,
++  isSameBoxSubHubLazycat: boolean,
++) => {
++  if (code === "PROFILE_HTML_LOGIN_PAGE") {
++    return "profiles.page.feedback.notifications.importFailedHtmlLogin";
++  }
++  if (code === "PROFILE_CONTENT_INVALID") {
++    return "profiles.page.feedback.notifications.importFailedInvalidContent";
++  }
++  if (code === "PROFILE_APPLY_FAILED") {
++    return "profiles.page.feedback.notifications.importFailedApply";
++  }
++  if (code === "IMPORT_NODES_TIMEOUT") {
++    return "profiles.page.feedback.notifications.importNodesTimeout";
++  }
++  if (code === "PROFILE_FETCH_TIMEOUT") {
++    return isSameBoxSubHubLazycat
++      ? "profiles.page.feedback.notifications.importSameBoxSubHubFail"
++      : "profiles.page.feedback.notifications.importFailedTimeout";
++  }
++  if (code === "PROFILE_FETCH_NETWORK_ERROR") {
++    return isSameBoxSubHubLazycat
++      ? "profiles.page.feedback.notifications.importSameBoxSubHubFail"
++      : "profiles.page.feedback.notifications.importFailedNetwork";
++  }
++  if (code === "PROFILE_FETCH_HTTP_ERROR") {
++    return isSameBoxSubHubLazycat
++      ? "profiles.page.feedback.notifications.importSameBoxSubHubFail"
++      : "profiles.page.feedback.notifications.importFailedHttp";
++  }
++  return isSameBoxSubHubLazycat
++    ? "profiles.page.feedback.notifications.importSameBoxSubHubFail"
++    : "profiles.page.feedback.notifications.importFail";
++};
++
++export const hasReadyNodes = (
++  proxyData: {
++    proxies?: IProxyItem[];
++  },
++  providerRecord: Record<string, import('tauri-plugin-mihomo-api').ProxyProvider>,
++) => {
++  const leafProxyCount = (proxyData?.proxies || []).filter((proxy) => {
++    const name = String(proxy?.name || "").toUpperCase();
++    return name && !READY_IGNORE_PROXY_NAMES.has(name);
++  }).length;
++
++  const providerProxyCount = Object.values(providerRecord || {}).reduce(
++    (sum, provider) => sum + (provider?.proxies?.length || 0),
++    0,
++  );
++
++  return leafProxyCount > 0 || providerProxyCount > 0;
++};
+diff --git a/src/pages/profiles.tsx b/src/pages/profiles.tsx
+index 7c2990a..e022e18 100644
+--- a/src/pages/profiles.tsx
++++ b/src/pages/profiles.tsx
+@@ -70,9 +70,13 @@ import {
+   useSetProfileLoading,
+ } from '@/store/app-store-context'
+ import { debugLog } from '@/utils/debug'
++import {
++  resolveImportErrorNoticeKey,
++  shouldRetryImportWithSelfProxy,
++} from '@/pages/profiles-import'
+ import { isValidUrl } from '@/utils/network'
+ 
+-// 与 src-tauri/src/main.rs 的 worker_limit 上限(8)保持一致，避免前后端更新风暴不对齐
++// Keep the profile update worker limit aligned with the WebPort API contract.
+ const PROFILE_UPDATE_WORKER_LIMIT = 8
+ const profilePointerSensor = PointerSensor.configure({
+   activationConstraints: () => undefined,
+@@ -190,6 +194,13 @@ const ProfilePage = () => {
+     setLoading(true)
+ 
+     const prevCurrent = profiles.current
++    const getImportErrorCode = (error: unknown) => {
++      if (error && typeof error === 'object') {
++        const code = (error as { code?: unknown }).code
++        if (typeof code === 'string' && code) return code
++      }
++      return ''
++    }
+ 
+     const handleImportSuccess = async (noticeKey: string) => {
+       showNotice.success(noticeKey)
+@@ -197,40 +208,67 @@ const ProfilePage = () => {
+       await performRobustRefresh(prevCurrent)
+     }
+     try {
+-      await mutate(() => importProfile(url), {
+-        id: 'import-profile',
+-        errorNotice: false,
+-      })
++      // 尝试正常导入
++      const result = await importProfile(url)
++      if (result.status === 'busy') {
++        showNotice.info('profiles.page.feedback.notifications.switchBusy')
++        return
++      }
++      if (result.status === 'invalid') {
++        throw Object.assign(new Error(result.message), {
++          code: result.kind || 'PROFILE_APPLY_FAILED',
++        })
++      }
+       await handleImportSuccess('shared.feedback.notifications.importSuccess')
+     } catch (initialErr) {
+       console.warn('[订阅导入] 首次导入失败:', initialErr)
+ 
+-      const initialDetail = errorDetail(initialErr)
+-      if (initialDetail.toLowerCase().includes('legacy tls')) {
+-        showNotice.error(initialErr)
++      const initialCode = getImportErrorCode(initialErr)
++      if (
++        initialCode === 'PROFILE_FETCH_TLS_ERROR' ||
++        String(initialErr).toLowerCase().includes('legacy tls')
++      ) {
++        showNotice.error('profiles.page.feedback.notifications.importFail')
++        return
++      }
++
++      if (!shouldRetryImportWithSelfProxy(initialCode)) {
++        showNotice.error(
++          resolveImportErrorNoticeKey(
++            initialCode,
++            /lazycat|heiyu/i.test(url),
++          ),
++          String(initialErr),
++        )
+         return
+       }
+ 
+       showNotice.info('profiles.page.feedback.notifications.importRetry')
+       try {
+-        await mutate(
+-          () =>
+-            importProfile(url, {
+-              with_proxy: false,
+-              self_proxy: true,
+-            }),
+-          {
+-            id: 'import-profile',
+-            errorNotice: false,
+-          },
+-        )
++        // 使用自身代理尝试导入
++        const result = await importProfile(url, {
++          with_proxy: false,
++          self_proxy: true,
++        })
++        if (result.status === 'busy') {
++          showNotice.info('profiles.page.feedback.notifications.switchBusy')
++          return
++        }
++        if (result.status === 'invalid') {
++          throw Object.assign(new Error(result.message), {
++            code: result.kind || 'PROFILE_APPLY_FAILED',
++          })
++        }
+         await handleImportSuccess(
+           'shared.feedback.notifications.importWithClashProxy',
+         )
+       } catch (retryErr) {
+         showNotice.error(
+-          'profiles.page.feedback.notifications.importFail',
+-          retryErr,
++          resolveImportErrorNoticeKey(
++            getImportErrorCode(retryErr),
++            /lazycat|heiyu/i.test(url),
++          ),
++          String(retryErr),
+         )
+       }
+     } finally {
+diff --git a/src/pages/proxies.tsx b/src/pages/proxies.tsx
+index 82533a4..f6d626f 100644
+--- a/src/pages/proxies.tsx
++++ b/src/pages/proxies.tsx
+@@ -1,5 +1,6 @@
+ import { LanOutlined, LanRounded, WarningRounded } from '@mui/icons-material'
+ import { Box, Button, ButtonGroup, Typography } from '@mui/material'
++import { isLzcWebRuntime } from '@root/browser/runtime'
+ import { useLockFn } from 'ahooks'
+ import { useEffect, useState } from 'react'
+ import { useTranslation } from 'react-i18next'
+@@ -32,6 +33,7 @@ const ProxyPage = () => {
+ 
+   // 从 localStorage 恢复链式代理按钮状态
+   const [isChainMode, setIsChainMode] = useState(() => {
++    if (isLzcWebRuntime()) return false
+     try {
+       const saved = localStorage.getItem('proxy-chain-mode-enabled')
+       return saved === 'true'
+@@ -73,6 +75,10 @@ const ProxyPage = () => {
+   })
+ 
+   const onToggleChainMode = () => {
++    if (isLzcWebRuntime()) {
++      showNotice.error('LazyCat Web 暂不支持动态代理链，请在订阅中配置链路。')
++      return
++    }
+     if (isChainMode) onExitChainMode().catch(() => {})
+     else setChainConfirmOpen(true)
+   }
+diff --git a/src/pages/unlock.tsx b/src/pages/unlock.tsx
+index 642339a..ab81f40 100644
+--- a/src/pages/unlock.tsx
++++ b/src/pages/unlock.tsx
+@@ -19,21 +19,24 @@ import {
+   alpha,
+   useTheme,
+ } from '@mui/material'
+-import { Channel } from '@tauri-apps/api/core'
++import { invoke } from '@tauri-apps/api/core'
+ import { useLockFn } from 'ahooks'
+-import { useEffect, useRef, useState } from 'react'
++import { useCallback, useEffect, useState } from 'react'
+ import { useTranslation } from 'react-i18next'
+ 
+ import { BaseEmpty, BasePage } from '@/components/base'
+-import {
+-  checkMediaUnlock,
+-  checkMediaUnlockItem,
+-  getUnlockItems,
+-  type UnlockItem,
+-} from '@/services/cmds'
+ import { showNotice } from '@/services/notice-service'
++import { probeRuntime } from '@/services/runtime-probe'
++
++interface UnlockItem {
++  name: string
++  status: string
++  region?: string | null
++  check_time?: string | null
++}
+ 
+ const UNLOCK_RESULTS_STORAGE_KEY = 'clash_verge_unlock_results'
++const UNLOCK_RESULTS_TIME_KEY = 'clash_verge_unlock_time'
+ 
+ const STATUS_LABEL_KEYS: Record<string, string> = {
+   Pending: 'tests.statuses.test.pending',
+@@ -94,103 +97,208 @@ const UnlockPage = () => {
+   const theme = useTheme()
+ 
+   const [unlockItems, setUnlockItems] = useState<UnlockItem[]>([])
+-  const unlockItemsRef = useRef<UnlockItem[]>([])
+   const [isCheckingAll, setIsCheckingAll] = useState(false)
+   const [loadingItems, setLoadingItems] = useState<string[]>([])
+ 
+-  const saveResultsToStorage = (items: UnlockItem[]) => {
+-    try {
+-      localStorage.setItem(UNLOCK_RESULTS_STORAGE_KEY, JSON.stringify(items))
+-    } catch (err) {
+-      console.error('Failed to save results to storage:', err)
+-    }
+-  }
++  const sortItemsByName = useCallback((items: UnlockItem[]) => {
++    return [...items].sort((a, b) => a.name.localeCompare(b.name))
++  }, [])
+ 
+-  useEffect(() => {
+-    let storedItems: UnlockItem[] = []
++  const mergeUnlockItems = useCallback(
++    (defaults: UnlockItem[], existing?: UnlockItem[] | null) => {
++      if (!existing || existing.length === 0) {
++        return defaults
++      }
++
++      const normalizedExisting = dedupeUnlockItems(existing)
++      const existingMap = new Map(
++        normalizedExisting.map((item) => [
++          normalizeUnlockName(item.name),
++          item,
++        ]),
++      )
++      const merged = defaults.map((item) => {
++        const normalizedName = normalizeUnlockName(item.name)
++        const matchedItem = existingMap.get(normalizedName)
++        if (matchedItem) {
++          return { ...matchedItem, name: item.name }
++        }
++        return item
++      })
++
++      const mergedNameSet = new Set(
++        merged.map((item) => normalizeUnlockName(item.name)),
++      )
++      normalizedExisting.forEach((item) => {
++        const normalizedName = normalizeUnlockName(item.name)
++        if (!mergedNameSet.has(normalizedName)) {
++          merged.push(item)
++          mergedNameSet.add(normalizedName)
++        }
++      })
++
++      return merged
++    },
++    [],
++  )
++
++  // 保存测试结果到本地存储
++  const saveResultsToStorage = useCallback(
++    (items: UnlockItem[], time: string | null) => {
++      try {
++        localStorage.setItem(UNLOCK_RESULTS_STORAGE_KEY, JSON.stringify(items))
++        if (time) {
++          localStorage.setItem(UNLOCK_RESULTS_TIME_KEY, time)
++        }
++      } catch (err) {
++        console.error('Failed to save results to storage:', err)
++      }
++    },
++    [],
++  )
++
++  const loadResultsFromStorage = useCallback((): {
++    items: UnlockItem[] | null
++    time: string | null
++  } => {
+     try {
+       const itemsJson = localStorage.getItem(UNLOCK_RESULTS_STORAGE_KEY)
++      const time = localStorage.getItem(UNLOCK_RESULTS_TIME_KEY)
++
+       if (itemsJson) {
+-        storedItems = dedupeUnlockItems(JSON.parse(itemsJson) as UnlockItem[])
++        const parsedItems = JSON.parse(itemsJson) as UnlockItem[]
++        return {
++          items: dedupeUnlockItems(parsedItems),
++          time,
++        }
+       }
+     } catch (err) {
+       console.error('Failed to load results from storage:', err)
+     }
+ 
+-    void (async () => {
++    return { items: null, time: null }
++  }, [])
++
++  const getUnlockItems = useCallback(
++    async (
++      existingItems: UnlockItem[] | null = null,
++      existingTime: string | null = null,
++    ) => {
+       try {
+-        const defaultItems = await getUnlockItems()
+-        const existingMap = new Map(
+-          storedItems.map((item) => [normalizeUnlockName(item.name), item]),
+-        )
+-        const mergedItems = defaultItems.map((item) => {
+-          const matchedItem = existingMap.get(normalizeUnlockName(item.name))
+-          return matchedItem ? { ...matchedItem, name: item.name } : item
+-        })
++        const defaultItems = await invoke<UnlockItem[]>('get_unlock_items')
++        const mergedItems = mergeUnlockItems(defaultItems, existingItems)
++        const sortedItems = sortItemsByName(mergedItems)
+ 
+-        const sortedItems = mergedItems.sort((a, b) =>
+-          a.name.localeCompare(b.name),
+-        )
+-        unlockItemsRef.current = sortedItems
+         setUnlockItems(sortedItems)
++        saveResultsToStorage(
++          sortedItems,
++          existingItems && existingItems.length > 0 ? existingTime : null,
++        )
+       } catch (err: any) {
+         console.error('Failed to get unlock items:', err)
+       }
++    },
++    [mergeUnlockItems, saveResultsToStorage, sortItemsByName],
++  )
++
++  useEffect(() => {
++    void (async () => {
++      const { items: storedItems, time: storedTime } = loadResultsFromStorage()
++
++      if (storedItems && storedItems.length > 0) {
++        setUnlockItems(sortItemsByName(storedItems))
++        await getUnlockItems(storedItems, storedTime)
++      } else {
++        await getUnlockItems()
++      }
+     })()
+-  }, [])
++  }, [getUnlockItems, loadResultsFromStorage, sortItemsByName])
+ 
+-  // 执行全部项目检测
+-  const checkAllMedia = useLockFn(async () => {
+-    const onComplete = new Channel<UnlockItem>((result) => {
+-      const updatedItems = unlockItemsRef.current.map((item) =>
+-        item.name === result.name ? result : item,
+-      )
+-      unlockItemsRef.current = updatedItems
+-      setUnlockItems(updatedItems)
+-      setLoadingItems((items) => items.filter((name) => name !== result.name))
++  const checkMediaUnlock = async (target?: string) => {
++    const result = await probeRuntime<{ items: UnlockItem[] }>({
++      kind: 'unlock',
++      target,
++      timeoutMs: 15000,
+     })
++    if (!Array.isArray(result.data?.items) || !result.data.items.length) {
++      throw new Error(result.message)
++    }
++    if (result.code !== 'OK') showNotice.error(result.message)
++    return result.data.items
++  }
+ 
++  const recordFailure = (name?: string) => {
++    const failed = unlockItems.map((item) =>
++      !name || item.name === name
++        ? { ...item, status: 'Failed', region: null, check_time: new Date().toISOString() }
++        : item,
++    )
++    setUnlockItems(failed)
++    saveResultsToStorage(failed, new Date().toLocaleString())
++  }
++
++  // 执行全部项目检测
++  const checkAllMedia = useLockFn(async () => {
+     try {
+       setIsCheckingAll(true)
+-      setLoadingItems(unlockItems.map((item) => item.name))
+-      const result = await checkMediaUnlock(onComplete)
+-      const sortedItems = result.sort((a, b) => a.name.localeCompare(b.name))
++      const result = await checkMediaUnlock()
++      const sortedItems = sortItemsByName(dedupeUnlockItems(result))
+ 
+-      unlockItemsRef.current = sortedItems
+       setUnlockItems(sortedItems)
+-      saveResultsToStorage(sortedItems)
++      const currentTime = new Date().toLocaleString()
++
++      saveResultsToStorage(sortedItems, currentTime)
++
++      setIsCheckingAll(false)
+     } catch (err: any) {
++      setIsCheckingAll(false)
++      recordFailure()
+       showNotice.error('tests.unlock.page.messages.detectionTimeout', err)
+       console.error('Failed to check media unlock:', err)
+-    } finally {
+-      setLoadingItems([])
+-      setIsCheckingAll(false)
+     }
+   })
+ 
+   // 检测单个流媒体服务
+-  const checkSingleMedia = async (name: string) => {
+-    setLoadingItems((items) => [...items, name])
++  const checkSingleMedia = useLockFn(async (name: string) => {
+     try {
+-      const result = await checkMediaUnlockItem(name)
+-      const updatedItems = unlockItemsRef.current.map((item) =>
+-        item.name === name ? result : item,
++      setLoadingItems((prev) => [...prev, name])
++      const result = await checkMediaUnlock(name)
++      const dedupedResult = dedupeUnlockItems(result)
++
++      const normalizedTargetName = normalizeUnlockName(name)
++      const targetItem = dedupedResult.find(
++        (item: UnlockItem) =>
++          normalizeUnlockName(item.name) === normalizedTargetName,
++      )
++
++      if (!targetItem) throw new Error(t('tests.statuses.test.failed'))
++      const updatedItems = sortItemsByName(
++        dedupeUnlockItems(
++          unlockItems.map((item: UnlockItem) =>
++            normalizeUnlockName(item.name) === normalizedTargetName
++              ? targetItem
++              : item,
++          ),
++        ),
+       )
+ 
+-      unlockItemsRef.current = updatedItems
+       setUnlockItems(updatedItems)
+-      saveResultsToStorage(updatedItems)
++      const currentTime = new Date().toLocaleString()
++
++      saveResultsToStorage(updatedItems, currentTime)
++
++      setLoadingItems((prev) => prev.filter((item) => item !== name))
+     } catch (err: any) {
++      setLoadingItems((prev) => prev.filter((item) => item !== name))
++      recordFailure(name)
+       showNotice.error(
+         'tests.unlock.page.messages.detectionFailedWithName',
+         { name },
+         err,
+       )
+       console.error(`Failed to check ${name}:`, err)
+-    } finally {
+-      setLoadingItems((items) => items.filter((item) => item !== name))
+     }
+-  }
++  })
+ 
+   // 状态颜色
+   const getStatusColor = (status: string) => {
+@@ -216,6 +324,7 @@ const UnlockPage = () => {
+     if (status === 'Yes') return <CheckCircleOutlined />
+     if (status === 'No') return <CancelOutlined />
+     if (status === 'Soon') return <AccessTimeOutlined />
++    if (status.includes('Failed')) return <HelpOutlined />
+     return <HelpOutlined />
+   }
+ 
+@@ -240,11 +349,7 @@ const UnlockPage = () => {
+           <Button
+             variant="contained"
+             size="small"
+-            disabled={
+-              unlockItems.length === 0 ||
+-              isCheckingAll ||
+-              loadingItems.length > 0
+-            }
++            disabled={isCheckingAll}
+             onClick={checkAllMedia}
+             startIcon={
+               isCheckingAll ? (
+diff --git a/src/services/api.ts b/src/services/api.ts
+index 8098b9c..239dee8 100644
+--- a/src/services/api.ts
++++ b/src/services/api.ts
+@@ -1,49 +1,5 @@
+-import { getName, getVersion } from '@tauri-apps/api/app'
+-import { fetch } from '@tauri-apps/plugin-http'
+-import i18n from 'i18next'
+-import { getBaseConfig } from 'tauri-plugin-mihomo-api'
++import { vergeInvoke } from '@root/browser/runtime'
+ 
+-import { debugLog } from '@/utils/debug'
+-
+-import { getRuntimeConfig } from './cmds'
+-
+-let userAgentPromise: Promise<string> | null = null
+-const getUserAgentPromise = () =>
+-  (userAgentPromise ??= Promise.all([getName(), getVersion()])
+-    .then(([name, version]) => `${name}/${version}`)
+-    .catch((error) => {
+-      console.debug('Failed to build User-Agent, fallback to default', error)
+-      return 'clash-verge-rev'
+-    }))
+-
+-const extractErrorMessage = (error: unknown): string | null =>
+-  error instanceof Error ? `${error.name}: ${error.message}`.trim() : null
+-
+-const retryWithBackoff = async <T>(
+-  fn: (bail: (error: unknown) => never) => Promise<T>,
+-  retries: number,
+-): Promise<T> => {
+-  let bailed = false
+-  const bail = (error: unknown): never => {
+-    bailed = true
+-    throw error
+-  }
+-
+-  for (let attempt = 0; ; attempt++) {
+-    try {
+-      return await fn(bail)
+-    } catch (error) {
+-      if (bailed || attempt >= retries) throw error
+-
+-      const delay = Math.min(
+-        Math.round((Math.random() + 1) * 1000 * 2 ** attempt),
+-        4000,
+-      )
+-      await new Promise((resolve) => setTimeout(resolve, delay))
+-    }
+-  }
+-}
+-// Get current IP and geolocation information （refactored IP detection with service-specific mappings）
+ interface IpInfo {
+   ip: string
+   country_code: string
+@@ -58,284 +14,12 @@ interface IpInfo {
+   timezone: string
+ }
+ 
+-// IP检测服务配置
+-interface ServiceConfig {
+-  url: string
+-  mapping: (data: any) => IpInfo
+-}
+-
+-// 可用的IP检测服务列表及字段映射
+-const IP_CHECK_SERVICES: ServiceConfig[] = [
+-  {
+-    url: 'https://api.ip.sb/geoip',
+-    mapping: (data) => ({
+-      ip: data.ip || '',
+-      country_code: data.country_code || '',
+-      country: data.country || '',
+-      region: data.region || '',
+-      city: data.city || '',
+-      organization: data.organization || data.isp || '',
+-      asn: data.asn || 0,
+-      asn_organization: data.asn_organization || '',
+-      longitude: data.longitude || 0,
+-      latitude: data.latitude || 0,
+-      timezone: data.timezone || '',
+-    }),
+-  },
+-  {
+-    url: 'https://ipapi.co/json',
+-    mapping: (data) => ({
+-      ip: data.ip || '',
+-      country_code: data.country_code || '',
+-      country: data.country_name || '',
+-      region: data.region || '',
+-      city: data.city || '',
+-      organization: data.org || '',
+-      asn: data.asn ? parseInt(data.asn.replace('AS', '')) : 0,
+-      asn_organization: data.org || '',
+-      longitude: data.longitude || 0,
+-      latitude: data.latitude || 0,
+-      timezone: data.timezone || '',
+-    }),
+-  },
+-  {
+-    url: 'https://api.ipapi.is/',
+-    mapping: (data) => ({
+-      ip: data.ip || '',
+-      country_code: data.location?.country_code || '',
+-      country: data.location?.country || '',
+-      region: data.location?.state || '',
+-      city: data.location?.city || '',
+-      organization: data.asn?.org || data.company?.name || '',
+-      asn: data.asn?.asn || 0,
+-      asn_organization: data.asn?.org || '',
+-      longitude: data.location?.longitude || 0,
+-      latitude: data.location?.latitude || 0,
+-      timezone: data.location?.timezone || '',
+-    }),
+-  },
+-  {
+-    url: 'https://ipwho.is/',
+-    mapping: (data) => ({
+-      ip: data.ip || '',
+-      country_code: data.country_code || '',
+-      country: data.country || '',
+-      region: data.region || '',
+-      city: data.city || '',
+-      organization: data.connection?.org || data.connection?.isp || '',
+-      asn: data.connection?.asn || 0,
+-      asn_organization: data.connection?.isp || '',
+-      longitude: data.longitude || 0,
+-      latitude: data.latitude || 0,
+-      timezone: data.timezone?.id || '',
+-    }),
+-  },
+-  {
+-    url: 'https://ip.api.skk.moe/cf-geoip',
+-    mapping: (data) => ({
+-      ip: data.ip || '',
+-      country_code: data.country || '',
+-      country: data.country || '',
+-      region: data.region || '',
+-      city: data.city || '',
+-      organization: data.asOrg || '',
+-      asn: data.asn || 0,
+-      asn_organization: data.asOrg || '',
+-      longitude: data.longitude || 0,
+-      latitude: data.latitude || 0,
+-      timezone: data.timezone || '',
+-    }),
+-  },
+-  {
+-    url: 'https://get.geojs.io/v1/ip/geo.json',
+-    mapping: (data) => ({
+-      ip: data.ip || '',
+-      country_code: data.country_code || '',
+-      country: data.country || '',
+-      region: data.region || '',
+-      city: data.city || '',
+-      organization: data.organization_name || '',
+-      asn: data.asn || 0,
+-      asn_organization: data.organization_name || '',
+-      longitude: Number(data.longitude) || 0,
+-      latitude: Number(data.latitude) || 0,
+-      timezone: data.timezone || '',
+-    }),
+-  },
+-]
+-
+-const getProxyHost = (allowLan: boolean, bindAddress: string) => {
+-  const address = bindAddress.trim().replace(/^\[|\]$/g, '')
+-  const normalizedAddress = address.toLowerCase()
+-  const isIpv6 = normalizedAddress.includes(':')
+-  const isIpv6Wildcard =
+-    isIpv6 &&
+-    normalizedAddress
+-      .split(':')
+-      .every((part) => part === '' || /^0+$/.test(part))
+-  const isWildcard =
+-    normalizedAddress === '*' ||
+-    normalizedAddress === '0.0.0.0' ||
+-    isIpv6Wildcard
+-
+-  if (!allowLan) return '127.0.0.1'
+-
+-  if (!address || isWildcard || normalizedAddress === 'localhost') {
+-    return isIpv6Wildcard ? '[::1]' : '127.0.0.1'
+-  }
+-
+-  return isIpv6 ? `[${address}]` : address
+-}
+-
+-interface ProxyBasicAuth {
+-  username: string
+-  password: string
+-}
+-
+-const parseProxyBasicAuth = (entry: string): ProxyBasicAuth | undefined => {
+-  const separator = entry.indexOf(':')
+-  if (separator < 0) return undefined
+-  return {
+-    username: entry.slice(0, separator),
+-    password: entry.slice(separator + 1),
+-  }
+-}
+-
+-// `/configs` only exposes usernames, so the password has to come from the
+-// generated runtime config.
+-const resolveProxyBasicAuth = async (
+-  enabledAuthentication: string[],
+-): Promise<ProxyBasicAuth | undefined> => {
+-  const inline = enabledAuthentication
+-    .map(parseProxyBasicAuth)
+-    .find((auth) => auth !== undefined)
+-  if (inline) return inline
+-
+-  try {
+-    const runtimeConfig = (await getRuntimeConfig()) as
+-      | (IConfigData & { authentication?: unknown })
+-      | null
+-    const runtimeAuthentication = Array.isArray(runtimeConfig?.authentication)
+-      ? runtimeConfig.authentication
+-      : []
+-    const storedAuthentication = runtimeAuthentication
+-      .filter((entry): entry is string => typeof entry === 'string')
+-      .map(parseProxyBasicAuth)
+-      .filter((auth): auth is ProxyBasicAuth => auth !== undefined)
+-
+-    return (
+-      storedAuthentication.find((auth) =>
+-        enabledAuthentication.includes(auth.username),
+-      ) ?? storedAuthentication[0]
+-    )
+-  } catch (error) {
+-    debugLog(
+-      'Failed to read the runtime config for local proxy authentication',
+-      error,
+-    )
+-    return undefined
+-  }
+-}
+-
+-const resolveIpProxy = async () => {
+-  const { mixedPort, allowLan, bindAddress, authentication } =
+-    await getBaseConfig()
+-  const proxyUrl = `http://${getProxyHost(allowLan, bindAddress)}:${mixedPort}`
+-  const enabledAuthentication = authentication ?? []
+-
+-  if (enabledAuthentication.length === 0) {
+-    return { all: proxyUrl }
+-  }
+-
+-  const basicAuth = await resolveProxyBasicAuth(enabledAuthentication)
+-  return {
+-    all: basicAuth ? { url: proxyUrl, basicAuth } : proxyUrl,
+-  }
+-}
+-
+-// 获取当前IP和地理位置信息
+-export const getIpInfo = async (): Promise<
+-  IpInfo & { lastFetchTs: number }
+-> => {
+-  // 配置参数
+-  const maxRetries = 2
+-  const serviceTimeout = 5000
+-
+-  const shuffledServices = IP_CHECK_SERVICES.slice().sort(
+-    () => Math.random() - 0.5,
+-  )
+-  let lastError: unknown | null = null
+-  const userAgent = await getUserAgentPromise()
+-  const proxy = await resolveIpProxy()
+-  console.debug('User-Agent for IP detection:', userAgent)
+-
+-  for (const service of shuffledServices) {
+-    debugLog(`尝试IP检测服务: ${service.url}`)
+-
+-    try {
+-      return await retryWithBackoff(async (bail) => {
+-        console.debug('Fetching IP information:', service.url)
+-
+-        const timeoutController = new AbortController()
+-        const timeoutId = setTimeout(() => {
+-          timeoutController.abort()
+-        }, serviceTimeout)
+-
+-        try {
+-          const response = await fetch(service.url, {
+-            method: 'GET',
+-            proxy,
+-            signal: timeoutController.signal,
+-            connectTimeout: serviceTimeout,
+-            headers: {
+-              'User-Agent': userAgent,
+-            },
+-          })
+-
+-          if (!response.ok) {
+-            return bail(
+-              new Error(
+-                `IP 检测服务出错，状态码: ${response.status} from ${service.url}`,
+-              ),
+-            )
+-          }
+-
+-          let data: any
+-          try {
+-            data = await response.json()
+-          } catch {
+-            return bail(new Error(`无法解析 JSON 响应 from ${service.url}`))
+-          }
+-
+-          if (data && data.ip) {
+-            debugLog(`IP检测成功，使用服务: ${service.url}`)
+-            return Object.assign(service.mapping(data), {
+-              // use last fetch success timestamp
+-              lastFetchTs: Date.now(),
+-            })
+-          } else {
+-            return bail(new Error(`无效的响应格式 from ${service.url}`))
+-          }
+-        } finally {
+-          clearTimeout(timeoutId)
+-        }
+-      }, maxRetries)
+-    } catch (error) {
+-      debugLog(`IP检测服务失败: ${service.url}`, error)
+-      lastError = error
+-    }
+-  }
+-
+-  if (lastError) {
+-    console.error('[IP Info] All detection services failed:', lastError)
+-    throw new Error(
+-      i18n.t(($) => $.home.components.ipInfo.errors.loadWithDetails, {
+-        message:
+-          extractErrorMessage(lastError) ||
+-          i18n.t(($) => $.shared.feedback.errors.unknown),
+-      }),
+-    )
+-  } else {
+-    throw new Error(i18n.t(($) => $.home.components.ipInfo.errors.noServices))
+-  }
++// Only the host can probe through its loopback proxy. Keep credentials there.
++export const getIpInfo = async (): Promise<IpInfo & { lastFetchTs: number }> => {
++  const result = await vergeInvoke<
++    | { status: 'success'; payload: IpInfo; lastFetchTs: number }
++    | { status: 'error'; errorMessage: string }
++  >('get_ip_info', {})
++  if (result.status !== 'success') throw new Error(result.errorMessage)
++  return { ...result.payload, lastFetchTs: result.lastFetchTs }
+ }
+diff --git a/src/services/cmds.ts b/src/services/cmds.ts
+index a3b91c9..283bbd1 100644
+--- a/src/services/cmds.ts
++++ b/src/services/cmds.ts
+@@ -1,4 +1,6 @@
+-import { Channel } from '@tauri-apps/api/core'
++import { saveWebRules } from '@root/browser/profile-rules'
++import { getWebProxyView } from '@root/browser/proxy-view'
++import { Channel, invoke } from '@tauri-apps/api/core'
+ import dayjs from 'dayjs'
+ 
+ import { showNotice } from '@/services/notice-service'
+@@ -7,6 +9,7 @@ import { debugLog } from '@/utils/debug'
+ import { commands } from './bindings'
+ import type {
+   DownloadEvent,
++  ValidationOutcome,
+   JsonValue,
+   ListenerProbe,
+   ProxyPortSettings,
+@@ -70,12 +73,19 @@ export async function readProfileFile(index: string) {
+   return commands.readProfileFile(index)
+ }
+ 
+-export async function saveProfileFile(index: string, fileData: string) {
++export async function saveProfileFile(
++  index: string, fileData: string, previous?: string, requireActive = false,
++) {
++  if (index.startsWith('lzc-rules:')) {
++    return saveWebRules(index, fileData, previous, requireActive)
++  }
+   return (await commands.saveProfileFile(index, fileData)).status === 'valid'
+ }
+ 
+ export async function importProfile(url: string, option?: IProfileOption) {
+-  return commands.importProfile(url, option || { with_proxy: true })
++  return invoke<ValidationOutcome>('import_profile', {
++    url, option: option || { with_proxy: true },
++  })
+ }
+ 
+ export async function reorderProfile(activeId: string, overId: string) {
+@@ -166,7 +176,7 @@ export async function switchProxyNode(
+ }
+ 
+ export async function getProxyView(): Promise<ProxyViewV1> {
+-  const view = await commands.getProxyView()
++  const view = await getWebProxyView()
+   if (view.schemaVersion !== 1) {
+     throw new Error('Unsupported proxy view schema: ' + view.schemaVersion)
+   }
+@@ -453,7 +463,7 @@ export const getSidecarFailure = async () => {
+ }
+ 
+ export const getAppUptime = async () => {
+-  return commands.getAppUptime()
++  return (await commands.getAppUptime()) * 1000
+ }
+ 
+ export const installService = async () => {
+diff --git a/src/services/delay.ts b/src/services/delay.ts
+index 10ac8a1..9fd1713 100644
+--- a/src/services/delay.ts
++++ b/src/services/delay.ts
+@@ -313,7 +313,7 @@ class DelayManager {
+         Promise.race([
+           this.unifiedDelayCheck(apiName, url, timeout, providerName),
+           new Promise<ProxyDelay>((resolve) => {
+-            setTimeout(() => resolve({ delay: 0 }), timeout)
++            setTimeout(() => resolve({ target: name, status: 'timeout', delay: 0 }), timeout)
+           }),
+         ])
+ 
+diff --git a/src/services/monaco.ts b/src/services/monaco.ts
+index e590d43..4d67b62 100644
+--- a/src/services/monaco.ts
++++ b/src/services/monaco.ts
+@@ -50,9 +50,9 @@ export const loadMonacoEditor = () => {
+   loadPromise ??= Promise.all([
+     import('@monaco-editor/react'),
+     import('monaco-editor'),
+-    import('monaco-editor/editor/editor.worker?worker'),
+-    import('monaco-editor/language/css/css.worker?worker'),
+-    import('monaco-editor/language/typescript/ts.worker?worker'),
++    import('monaco-editor/esm/vs/editor/editor.worker?worker'),
++    import('monaco-editor/esm/vs/language/css/css.worker?worker'),
++    import('monaco-editor/esm/vs/language/typescript/ts.worker?worker'),
+     import('monaco-yaml'),
+     import('meta-json-schema/schemas/meta-json-schema.json'),
+     import('types-pac/pac.d.ts?raw'),
+diff --git a/src/services/profile-health.test.ts b/src/services/profile-health.test.ts
+new file mode 100644
+index 0000000..3354eb3
+--- /dev/null
++++ b/src/services/profile-health.test.ts
+@@ -0,0 +1,74 @@
++import { describe, expect, it } from "vitest";
++
++import { getExpectedRuntimeInfo } from "../../../../browser/runtime";
++
++import {
++  getProfileHealth,
++  hasUsableProxyProviderSnapshot,
++  hasUsableProxySnapshot,
++  shouldFreezeProxySnapshots,
++  shouldRefreshAfterRecovery,
++} from "./profile-health";
++
++describe("profile health helpers", () => {
++  it("freezes proxy snapshots while runtime profile health is degraded", () => {
++    expect(
++      shouldFreezeProxySnapshots({
++        status: "degraded",
++        activeProfileId: "demo",
++        lastGoodProfileId: "demo",
++        lastAppliedAt: "2026-03-31T01:44:24Z",
++        lastError: "订阅拉取超时（20s）",
++        providerCounts: { "high-premium": 7 },
++      }),
++    ).toBe(true);
++  });
++
++  it("requests a recovery refresh only when health turns ready again", () => {
++    const degraded = {
++      status: "degraded" as const,
++      activeProfileId: "demo",
++      lastGoodProfileId: "demo",
++      lastAppliedAt: "2026-03-31T01:44:24Z",
++      lastError: "订阅拉取超时（20s）",
++      providerCounts: { "high-premium": 7 },
++    };
++    const ready = {
++      ...degraded,
++      status: "ready" as const,
++      lastError: "",
++    };
++
++    expect(shouldRefreshAfterRecovery(degraded, ready)).toBe(true);
++    expect(shouldRefreshAfterRecovery(ready, ready)).toBe(false);
++  });
++
++  it("treats proxy and provider snapshots as usable when shape is complete", () => {
++    expect(
++      hasUsableProxySnapshot({
++        groups: [],
++        proxies: [],
++        global: { all: [] },
++      }),
++    ).toBe(true);
++    expect(hasUsableProxyProviderSnapshot({ "high-premium": {} })).toBe(true);
++    expect(hasUsableProxySnapshot(null)).toBe(false);
++  });
++
++  it("extracts optional profile health from runtime info", () => {
++    const expected = getExpectedRuntimeInfo();
++    const runtimeInfo = {
++      ...expected,
++      profileHealth: {
++        status: "degraded" as const,
++        activeProfileId: "demo",
++        lastGoodProfileId: "demo",
++        lastAppliedAt: "2026-03-31T01:44:24Z",
++        lastError: "订阅拉取超时（20s）",
++        providerCounts: { "high-premium": 7 },
++      },
++    };
++
++    expect(getProfileHealth(runtimeInfo)?.status).toBe("degraded");
++  });
++});
+diff --git a/src/services/profile-health.ts b/src/services/profile-health.ts
+new file mode 100644
+index 0000000..b0cd82e
+--- /dev/null
++++ b/src/services/profile-health.ts
+@@ -0,0 +1,39 @@
++import type { RuntimeInfo, RuntimeProfileHealth } from "@root/browser/runtime";
++
++export const getProfileHealth = (
++  runtimeInfo: RuntimeInfo | null | undefined,
++): RuntimeProfileHealth | null => {
++  const health = runtimeInfo?.profileHealth;
++  if (!health) {
++    return null;
++  }
++  return health;
++};
++
++export const shouldFreezeProxySnapshots = (
++  health: RuntimeProfileHealth | null | undefined,
++) => health?.status === "degraded";
++
++export const shouldRefreshAfterRecovery = (
++  previous: RuntimeProfileHealth | null | undefined,
++  next: RuntimeProfileHealth | null | undefined,
++) => previous?.status === "degraded" && next?.status === "ready";
++
++export const hasUsableProxySnapshot = (value: unknown) => {
++  if (!value || typeof value !== "object") {
++    return false;
++  }
++  const candidate = value as {
++    groups?: unknown[];
++    proxies?: unknown[];
++    global?: { all?: unknown[] } | null;
++  };
++  return (
++    Array.isArray(candidate.groups) ||
++    Array.isArray(candidate.proxies) ||
++    !!candidate.global
++  );
++};
++
++export const hasUsableProxyProviderSnapshot = (value: unknown) =>
++  !!value && typeof value === "object";
+diff --git a/src/services/proxy-scroll-positions.test.ts b/src/services/proxy-scroll-positions.test.ts
+new file mode 100644
+index 0000000..be67d71
+--- /dev/null
++++ b/src/services/proxy-scroll-positions.test.ts
+@@ -0,0 +1,108 @@
++import { afterEach, describe, expect, it, vi } from 'vitest'
++
++import {
++  getProxyScrollPosition,
++  PROXY_SCROLL_POSITIONS_KEY,
++  PROXY_SCROLL_POSITIONS_SCHEMA_VERSION,
++  saveProxyScrollPosition,
++} from './proxy-scroll-positions'
++
++const createStorage = () => {
++  const values = new Map<string, string>()
++  return {
++    getItem: vi.fn((key: string) => values.get(key) ?? null),
++    setItem: vi.fn((key: string, value: string) => values.set(key, value)),
++    removeItem: vi.fn((key: string) => values.delete(key)),
++  } as unknown as Storage
++}
++
++afterEach(() => {
++  vi.restoreAllMocks()
++})
++
++describe('proxy scroll position storage', () => {
++  it('migrates v2.4.7 rule and global positions in place', () => {
++    const storage = createStorage()
++    storage.setItem(
++      PROXY_SCROLL_POSITIONS_KEY,
++      JSON.stringify({ rule: 120, global: 240 }),
++    )
++
++    expect(getProxyScrollPosition('rule:normal', storage)).toBe(120)
++    expect(JSON.parse(storage.getItem(PROXY_SCROLL_POSITIONS_KEY) ?? '')).toEqual(
++      {
++        version: PROXY_SCROLL_POSITIONS_SCHEMA_VERSION,
++        'rule:normal': 120,
++        'global:normal': 240,
++      },
++    )
++    expect(getProxyScrollPosition('global:normal', storage)).toBe(240)
++  })
++
++  it('accepts existing new keys and adds an explicit schema version', () => {
++    const storage = createStorage()
++    storage.setItem(
++      PROXY_SCROLL_POSITIONS_KEY,
++      JSON.stringify({ 'rule:normal': 80 }),
++    )
++
++    expect(getProxyScrollPosition('rule:normal', storage)).toBe(80)
++    expect(JSON.parse(storage.getItem(PROXY_SCROLL_POSITIONS_KEY) ?? '')).toEqual(
++      { version: PROXY_SCROLL_POSITIONS_SCHEMA_VERSION, 'rule:normal': 80 },
++    )
++  })
++
++  it('drops unknown schema versions and malformed stored values', () => {
++    const storage = createStorage()
++    storage.setItem(
++      PROXY_SCROLL_POSITIONS_KEY,
++      JSON.stringify({ version: PROXY_SCROLL_POSITIONS_SCHEMA_VERSION + 1 }),
++    )
++    expect(getProxyScrollPosition('rule:normal', storage)).toBeUndefined()
++    expect(storage.getItem(PROXY_SCROLL_POSITIONS_KEY)).toBeNull()
++
++    storage.setItem(PROXY_SCROLL_POSITIONS_KEY, 'not-json')
++    expect(getProxyScrollPosition('global:normal', storage)).toBeUndefined()
++    expect(storage.getItem(PROXY_SCROLL_POSITIONS_KEY)).toBeNull()
++  })
++
++  it('removes legacy fields when writing a migrated key', () => {
++    const storage = createStorage()
++    storage.setItem(
++      PROXY_SCROLL_POSITIONS_KEY,
++      JSON.stringify({ version: PROXY_SCROLL_POSITIONS_SCHEMA_VERSION, rule: 120 }),
++    )
++
++    saveProxyScrollPosition('rule:normal', 300, storage)
++    expect(JSON.parse(storage.getItem(PROXY_SCROLL_POSITIONS_KEY) ?? '')).toEqual(
++      {
++        version: PROXY_SCROLL_POSITIONS_SCHEMA_VERSION,
++        'rule:normal': 300,
++      },
++    )
++  })
++
++  it('treats a throwing localStorage getter as unavailable', () => {
++    const originalDescriptor = Object.getOwnPropertyDescriptor(
++      globalThis,
++      'localStorage',
++    )
++    Object.defineProperty(globalThis, 'localStorage', {
++      configurable: true,
++      get() {
++        throw new Error('storage is unavailable')
++      },
++    })
++
++    try {
++      expect(getProxyScrollPosition('rule:normal')).toBeUndefined()
++      expect(() => saveProxyScrollPosition('rule:normal', 300)).not.toThrow()
++    } finally {
++      if (originalDescriptor) {
++        Object.defineProperty(globalThis, 'localStorage', originalDescriptor)
++      } else {
++        Reflect.deleteProperty(globalThis, 'localStorage')
++      }
++    }
++  })
++})
+diff --git a/src/services/proxy-scroll-positions.ts b/src/services/proxy-scroll-positions.ts
+new file mode 100644
+index 0000000..24c0a78
+--- /dev/null
++++ b/src/services/proxy-scroll-positions.ts
+@@ -0,0 +1,127 @@
++export const PROXY_SCROLL_POSITIONS_KEY = 'proxy-scroll-positions'
++export const PROXY_SCROLL_POSITIONS_SCHEMA_VERSION = 2
++
++const LEGACY_SCROLL_POSITION_KEYS = ['rule', 'global'] as const
++
++type StoredScrollPositions = Record<string, unknown>
++
++const getStorage = (): Storage | null => {
++  try {
++    return globalThis.localStorage ?? null
++  } catch {
++    return null
++  }
++}
++
++const isRecord = (value: unknown): value is StoredScrollPositions =>
++  typeof value === 'object' && value !== null && !Array.isArray(value)
++
++const isScrollPosition = (value: unknown): value is number =>
++  typeof value === 'number' && Number.isFinite(value) && value >= 0
++
++const legacyKeyFor = (scrollPositionKey: string) => {
++  if (!scrollPositionKey.endsWith(':normal')) return null
++
++  const mode = scrollPositionKey.slice(0, -':normal'.length)
++  return LEGACY_SCROLL_POSITION_KEYS.includes(
++    mode as (typeof LEGACY_SCROLL_POSITION_KEYS)[number],
++  )
++    ? mode
++    : null
++}
++
++const clearStoredPositions = (storage: Storage) => {
++  try {
++    storage.removeItem(PROXY_SCROLL_POSITIONS_KEY)
++  } catch {
++    // Storage can be unavailable in private browsing or when quota is denied.
++  }
++}
++
++const persistPositions = (storage: Storage, positions: StoredScrollPositions) => {
++  try {
++    storage.setItem(
++      PROXY_SCROLL_POSITIONS_KEY,
++      JSON.stringify(positions),
++    )
++  } catch (error) {
++    console.error('Error saving scroll position:', error)
++  }
++}
++
++const loadPositions = (storage: Storage): StoredScrollPositions | null => {
++  let raw: string | null
++  try {
++    raw = storage.getItem(PROXY_SCROLL_POSITIONS_KEY)
++  } catch {
++    return null
++  }
++  if (!raw) return null
++
++  let parsed: unknown
++  try {
++    parsed = JSON.parse(raw)
++  } catch {
++    clearStoredPositions(storage)
++    return null
++  }
++  if (!isRecord(parsed)) {
++    clearStoredPositions(storage)
++    return null
++  }
++
++  if (
++    parsed.version !== undefined &&
++    parsed.version !== PROXY_SCROLL_POSITIONS_SCHEMA_VERSION
++  ) {
++    clearStoredPositions(storage)
++    return null
++  }
++
++  const positions = { ...parsed }
++  let changed = parsed.version !== PROXY_SCROLL_POSITIONS_SCHEMA_VERSION
++
++  for (const legacyKey of LEGACY_SCROLL_POSITION_KEYS) {
++    const newKey = `${legacyKey}:normal`
++    if (!isScrollPosition(positions[newKey]) && isScrollPosition(positions[legacyKey])) {
++      positions[newKey] = positions[legacyKey]
++      changed = true
++    }
++    if (legacyKey in positions) {
++      delete positions[legacyKey]
++      changed = true
++    }
++  }
++
++  positions.version = PROXY_SCROLL_POSITIONS_SCHEMA_VERSION
++  if (changed) persistPositions(storage, positions)
++  return positions
++}
++
++export const getProxyScrollPosition = (
++  scrollPositionKey: string,
++  storage = getStorage(),
++): number | undefined => {
++  if (!storage) return undefined
++
++  const positions = loadPositions(storage)
++  const savedPosition = positions?.[scrollPositionKey]
++  return isScrollPosition(savedPosition) ? savedPosition : undefined
++}
++
++export const saveProxyScrollPosition = (
++  scrollPositionKey: string,
++  scrollTop: number,
++  storage = getStorage(),
++) => {
++  if (!storage || !isScrollPosition(scrollTop)) return
++
++  const positions = loadPositions(storage) ?? {
++    version: PROXY_SCROLL_POSITIONS_SCHEMA_VERSION,
++  }
++  const legacyKey = legacyKeyFor(scrollPositionKey)
++  if (legacyKey) delete positions[legacyKey]
++  positions[scrollPositionKey] = scrollTop
++  positions.version = PROXY_SCROLL_POSITIONS_SCHEMA_VERSION
++  persistPositions(storage, positions)
++}
+diff --git a/src/services/runtime-probe.test.ts b/src/services/runtime-probe.test.ts
+new file mode 100644
+index 0000000..ee8943a
+--- /dev/null
++++ b/src/services/runtime-probe.test.ts
+@@ -0,0 +1,91 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++
++import { probeRuntime } from "./runtime-probe";
++
++afterEach(() => {
++  vi.unstubAllGlobals();
++  vi.restoreAllMocks();
++});
++
++describe("probeRuntime", () => {
++  it("maps plain-text timeout failures into structured probe errors", async () => {
++    vi.stubGlobal("window", {
++      __LZCAPP_MIHOMO__: {
++        vergeApiBaseUrl: "/verge-api",
++      },
++    } as typeof globalThis & {
++      __LZCAPP_MIHOMO__?: {
++        vergeApiBaseUrl?: string;
++      };
++    });
++
++    vi.stubGlobal(
++      "fetch",
++      vi.fn(async () =>
++        new Response("ETIMEDOUT timeout\n", {
++          status: 502,
++          headers: {
++            "Content-Type": "text/plain; charset=utf-8",
++          },
++        }),
++      ),
++    );
++
++    await expect(
++      probeRuntime({
++        kind: "ip_info",
++        timeoutMs: 5000,
++      }),
++    ).rejects.toMatchObject({
++      code: "TIMEOUT",
++      message: "ETIMEDOUT timeout",
++    });
++  });
++
++  it("preserves successful JSON envelopes from the probe backend", async () => {
++    vi.stubGlobal("window", {
++      __LZCAPP_MIHOMO__: {
++        vergeApiBaseUrl: "/verge-api",
++      },
++    } as typeof globalThis & {
++      __LZCAPP_MIHOMO__?: {
++        vergeApiBaseUrl?: string;
++      };
++    });
++
++    vi.stubGlobal(
++      "fetch",
++      vi.fn(async () =>
++        new Response(
++          JSON.stringify({
++            ok: true,
++            code: "OK",
++            message: "ok",
++            durationMs: 42,
++            fromCache: false,
++            data: { status: "success" },
++          }),
++          {
++            status: 200,
++            headers: {
++              "Content-Type": "application/json; charset=utf-8",
++            },
++          },
++        ),
++      ),
++    );
++
++    await expect(
++      probeRuntime<{ status: string }>({
++        kind: "unlock",
++      }),
++    ).resolves.toEqual({
++      ok: true,
++      code: "OK",
++      message: "ok",
++      durationMs: 42,
++      fromCache: false,
++      data: { status: "success" },
++    });
++  });
++});
+diff --git a/src/services/runtime-probe.ts b/src/services/runtime-probe.ts
+new file mode 100644
+index 0000000..155f053
+--- /dev/null
++++ b/src/services/runtime-probe.ts
+@@ -0,0 +1,177 @@
++import { invoke } from "@tauri-apps/api/core";
++import { extractErrorMessage } from "foxts/extract-error-message";
++
++export type ProbeCode =
++  | "OK"
++  | "TIMEOUT"
++  | "UPSTREAM_TLS"
++  | "PROXY_UNREACHABLE"
++  | "NO_ACTIVE_PROXY"
++  | "TARGET_BLOCKED"
++  | "UNKNOWN";
++
++export type ProbeEnvelope<T = unknown> = {
++  ok: boolean;
++  code: ProbeCode;
++  message: string;
++  data?: T;
++  durationMs: number;
++  fromCache: boolean;
++};
++
++export type ProbeRequest = {
++  kind: "ip_info" | "unlock" | "url";
++  target?: string;
++  timeoutMs?: number;
++  proxyGroup?: string;
++};
++
++const hasWebPortRuntime = () =>
++  typeof window !== "undefined" &&
++  !!window.__LZCAPP_MIHOMO__?.vergeApiBaseUrl;
++
++export const createProbeError = (
++  code: ProbeCode,
++  message: string,
++  payload?: unknown,
++) => {
++  const error = new Error(message) as Error & {
++    code?: ProbeCode;
++    payload?: unknown;
++  };
++  error.code = code;
++  error.payload = payload;
++  return error;
++};
++
++const classifyProbeFailure = (
++  rawText: string,
++  status: number,
++): Pick<ProbeEnvelope, "code" | "message"> => {
++  const text = rawText.trim();
++  const upper = text.toUpperCase();
++
++  if (upper.includes("ETIMEDOUT") || upper.includes("TIMEOUT")) {
++    return {
++      code: "TIMEOUT",
++      message: text || "探测超时。",
++    };
++  }
++
++  if (
++    upper.includes("ECONNREFUSED") ||
++    upper.includes("ECONNRESET") ||
++    upper.includes("EHOSTUNREACH") ||
++    upper.includes("ENETUNREACH")
++  ) {
++    return {
++      code: "PROXY_UNREACHABLE",
++      message: text || "探测代理不可达。",
++    };
++  }
++
++  if (upper.includes("TLS") || upper.includes("SSL")) {
++    return {
++      code: "UPSTREAM_TLS",
++      message: text || "上游 TLS 握手失败。",
++    };
++  }
++
++  return {
++    code: "UNKNOWN",
++    message: text || `HTTP ${status}`,
++  };
++};
++
++const buildProbeEnvelope = <T>(
++  response: Response,
++  rawText: string,
++): ProbeEnvelope<T> => {
++  const failure = classifyProbeFailure(rawText, response.status);
++  return {
++    ok: false,
++    code: failure.code,
++    message: failure.message,
++    durationMs: 0,
++    fromCache: false,
++  };
++};
++
++const parseProbeResponse = async <T>(response: Response) => {
++  let payload: ProbeEnvelope<T>;
++  const rawText = await response.text();
++
++  try {
++    const contentType = response.headers.get("content-type") ?? "";
++    if (contentType.includes("application/json")) {
++      payload = JSON.parse(rawText) as ProbeEnvelope<T>;
++    } else {
++      payload = buildProbeEnvelope<T>(response, rawText);
++    }
++  } catch (error) {
++    payload = buildProbeEnvelope<T>(
++      response,
++      rawText || extractErrorMessage(error) || "探测响应解析失败。",
++    );
++  }
++
++  if (!response.ok || !payload.ok) {
++    throw createProbeError(
++      payload?.code || "UNKNOWN",
++      payload.message || "探测失败。",
++      payload,
++    );
++  }
++
++  return payload;
++};
++
++export const probeRuntime = async <T>(
++  request: ProbeRequest,
++): Promise<ProbeEnvelope<T>> => {
++  if (hasWebPortRuntime()) {
++    const response = await fetch("/fetch/probe", {
++      method: "POST",
++      credentials: "same-origin",
++      headers: {
++        "Content-Type": "application/json",
++      },
++      body: JSON.stringify(request),
++    });
++    return parseProbeResponse<T>(response);
++  }
++
++  if (request.kind === "ip_info") {
++    const result = await invoke<T>("get_ip_info");
++    return {
++      ok: true,
++      code: "OK",
++      message: "ok",
++      data: result,
++      durationMs: 0,
++      fromCache: false,
++    };
++  }
++
++  if (request.kind === "unlock") {
++    const result = await invoke<T>("check_media_unlock");
++    return {
++      ok: true,
++      code: "OK",
++      message: "ok",
++      data: result,
++      durationMs: 0,
++      fromCache: false,
++    };
++  }
++
++  const result = await invoke<T>("test_delay", { url: request.target });
++  return {
++    ok: true,
++    code: "OK",
++    message: "ok",
++    data: result,
++    durationMs: 0,
++    fromCache: false,
++  };
++};
+diff --git a/src/services/update.ts b/src/services/update.ts
+index f541aee..fab7316 100644
+--- a/src/services/update.ts
++++ b/src/services/update.ts
+@@ -4,7 +4,7 @@ import {
+   type Update,
+ } from '@tauri-apps/plugin-updater'
+ 
+-// The plugin's version comparator is overridden in src-tauri/src/lib.rs, so an update
++// The plugin's version comparator is overridden in the desktop runtime, so an update
+ // returned by `check` is already installable and needs no extra filtering here.
+ export const checkForUpdate = async (
+   options?: CheckOptions,
+diff --git a/src/services/web-runtime.test.ts b/src/services/web-runtime.test.ts
+new file mode 100644
+index 0000000..d0450f6
+--- /dev/null
++++ b/src/services/web-runtime.test.ts
+@@ -0,0 +1,147 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++
++import {
++  assessRuntimeContract,
++  createWebCommandResult,
++  getExpectedRuntimeInfo,
++  getWebActionPolicy,
++} from "../../../../browser/runtime";
++
++afterEach(() => {
++  vi.unstubAllGlobals();
++});
++
++describe("getWebActionPolicy", () => {
++  it("marks system proxy as disabled with lazycat guidance", () => {
++    vi.stubGlobal("window", {
++      __LZCAPP_MIHOMO__: {},
++    } as unknown as typeof globalThis);
++
++    expect(getWebActionPolicy("systemProxy")).toEqual({
++      mode: "disabled",
++      reason:
++        "LazyCat 微服 Web 版不支持接管宿主机系统代理，请使用虚拟网卡模式（TUN）或显式代理入口。",
++    });
++  });
++
++  it("marks directory open as degraded with copy-path fallback", () => {
++    vi.stubGlobal("window", {
++      __LZCAPP_MIHOMO__: {},
++    } as unknown as typeof globalThis);
++
++    expect(getWebActionPolicy("directoryOpen")).toEqual({
++      mode: "degraded",
++      reason: "LazyCat Web 版无法直接打开宿主机目录，将改为复制目录路径。",
++      label: "复制路径",
++      fallback: "copy-path",
++    });
++  });
++
++  it("marks devtools as disabled with browser guidance", () => {
++    vi.stubGlobal("window", {
++      __LZCAPP_MIHOMO__: {},
++    } as unknown as typeof globalThis);
++
++    expect(getWebActionPolicy("devtools")).toEqual({
++      mode: "disabled",
++      reason: "请使用浏览器 DevTools。",
++      label: "浏览器 DevTools",
++    });
++  });
++
++  it("ignores runtime capability overrides for system proxy", () => {
++    const expected = getExpectedRuntimeInfo();
++    vi.stubGlobal("window", {
++      __LZCAPP_MIHOMO__: {
++        runtimeInfo: {
++          ...expected,
++          capabilities: {
++            ...expected.capabilities,
++            systemProxy: {
++              mode: "degraded",
++              reason: "runtime override",
++              label: "custom policy",
++            },
++          },
++        },
++      },
++    } as typeof globalThis & {
++      __LZCAPP_MIHOMO__?: {
++        runtimeInfo?: typeof expected;
++      };
++    });
++
++    expect(getWebActionPolicy("systemProxy")).toEqual({
++      mode: "disabled",
++      reason:
++        "LazyCat 微服 Web 版不支持接管宿主机系统代理，请使用虚拟网卡模式（TUN）或显式代理入口。",
++    });
++  });
++
++  it("prefers runtime capability overrides when the backend reports empty runtime mode", () => {
++    const expected = getExpectedRuntimeInfo();
++    vi.stubGlobal("window", {
++      __LZCAPP_MIHOMO__: {
++        runtimeInfo: {
++          ...expected,
++          capabilities: {
++            ...expected.capabilities,
++            runtimeProfile: {
++              mode: "degraded",
++              reason:
++                "当前没有活动配置文件；运行态修改会写入空配置运行态，需要持久配置时请先新建或选择配置。",
++              label: "空配置运行态",
++            },
++          },
++        },
++      },
++    } as typeof globalThis & {
++      __LZCAPP_MIHOMO__?: {
++        runtimeInfo?: typeof expected;
++      };
++    });
++
++    expect(getWebActionPolicy("runtimeProfile")).toEqual({
++      mode: "degraded",
++      reason:
++        "当前没有活动配置文件；运行态修改会写入空配置运行态，需要持久配置时请先新建或选择配置。",
++      label: "空配置运行态",
++    });
++  });
++});
++
++describe("createWebCommandResult", () => {
++  it("preserves kind, message and data payload", () => {
++    expect(
++      createWebCommandResult("degraded", "copied", { path: "/tmp/demo" }),
++    ).toEqual({
++      kind: "degraded",
++      message: "copied",
++      data: { path: "/tmp/demo" },
++    });
++  });
++});
++
++describe("assessRuntimeContract", () => {
++  it("blocks startup when package fingerprint mismatches", () => {
++    const expected = getExpectedRuntimeInfo();
++    expect(
++      assessRuntimeContract({
++        ...expected,
++        packageFingerprint: `${expected.packageFingerprint}-drift`,
++      }).status,
++    ).toBe("blocked");
++  });
++
++  it("warns on build drift when contract is still compatible", () => {
++    const expected = getExpectedRuntimeInfo();
++    const assessment = assessRuntimeContract({
++      ...expected,
++      buildId: `${expected.buildId}-next`,
++      gitCommit: "deadbeef",
++    });
++
++    expect(assessment.status).toBe("warning");
++    expect(assessment.warning?.code).toBe("DEPLOYMENT_DRIFT");
++  });
++});
+diff --git a/src/services/webdav-status.test.ts b/src/services/webdav-status.test.ts
+new file mode 100644
+index 0000000..2f151fb
+--- /dev/null
++++ b/src/services/webdav-status.test.ts
+@@ -0,0 +1,211 @@
++import { afterEach, describe, expect, it, vi } from 'vitest'
++
++import {
++  buildWebdavSignature,
++  clearWebdavStatus,
++  getWebdavStatus,
++  setWebdavStatus,
++  WEBDAV_STATUS_KEY,
++  WEBDAV_STATUS_SCHEMA_VERSION,
++  WEBDAV_STATUS_TTL_MS,
++} from './webdav-status'
++
++const NOW = 1_700_000_000_000
++
++const createStorage = () => {
++  const values = new Map<string, string>()
++  return {
++    getItem: vi.fn((key: string) => values.get(key) ?? null),
++    setItem: vi.fn((key: string, value: string) => values.set(key, value)),
++    removeItem: vi.fn((key: string) => values.delete(key)),
++  } as unknown as Storage
++}
++
++const config = {
++  webdav_url: 'https://dav.example.test/backup',
++  webdav_username: 'alice',
++  webdav_password: 'do-not-store-this',
++}
++
++afterEach(() => {
++  vi.unstubAllGlobals()
++  vi.restoreAllMocks()
++})
++
++describe('WebDAV status storage', () => {
++  it('uses an endpoint and username identity without persisting the password', () => {
++    const storage = createStorage()
++    vi.stubGlobal('localStorage', storage)
++    vi.spyOn(Date, 'now').mockReturnValue(NOW)
++
++    const signature = buildWebdavSignature(config)
++    setWebdavStatus(signature, 'ready')
++
++    const raw = storage.getItem(WEBDAV_STATUS_KEY) ?? ''
++    const payload = JSON.parse(raw) as Record<string, unknown>
++    expect(signature).toBe(
++      JSON.stringify([config.webdav_url, config.webdav_username]),
++    )
++    expect(raw).not.toContain(config.webdav_password)
++    expect(payload.version).toBe(WEBDAV_STATUS_SCHEMA_VERSION)
++    expect(payload.updatedAt).toBe(NOW)
++    expect(getWebdavStatus(signature)).toBe('ready')
++  })
++
++  it('removes expired status instead of returning stale state', () => {
++    const storage = createStorage()
++    vi.stubGlobal('localStorage', storage)
++    vi.spyOn(Date, 'now').mockReturnValue(NOW)
++    const signature = buildWebdavSignature(config)
++
++    storage.setItem(
++      WEBDAV_STATUS_KEY,
++      JSON.stringify({
++        version: WEBDAV_STATUS_SCHEMA_VERSION,
++        signature,
++        status: 'ready',
++        updatedAt: NOW - WEBDAV_STATUS_TTL_MS - 1,
++      }),
++    )
++
++    expect(getWebdavStatus(signature)).toBe('unknown')
++    expect(storage.getItem(WEBDAV_STATUS_KEY)).toBeNull()
++  })
++
++  it('clears legacy password-bearing entries without migrating them', () => {
++    const storage = createStorage()
++    vi.stubGlobal('localStorage', storage)
++    vi.spyOn(Date, 'now').mockReturnValue(NOW)
++    const signature = buildWebdavSignature(config)
++    const legacySignature = JSON.stringify([
++      config.webdav_url,
++      config.webdav_username,
++      config.webdav_password,
++    ])
++
++    storage.setItem(
++      WEBDAV_STATUS_KEY,
++      JSON.stringify({
++        signature: legacySignature,
++        status: 'ready',
++        updatedAt: NOW,
++      }),
++    )
++
++    expect(getWebdavStatus(signature)).toBe('unknown')
++    expect(storage.getItem(WEBDAV_STATUS_KEY)).toBeNull()
++  })
++
++  it('clears password-bearing fields even when the signature is current', () => {
++    const storage = createStorage()
++    vi.stubGlobal('localStorage', storage)
++    vi.spyOn(Date, 'now').mockReturnValue(NOW)
++    const signature = buildWebdavSignature(config)
++
++    storage.setItem(
++      WEBDAV_STATUS_KEY,
++      JSON.stringify({
++        version: WEBDAV_STATUS_SCHEMA_VERSION,
++        signature,
++        status: 'ready',
++        updatedAt: NOW,
++        password: config.webdav_password,
++      }),
++    )
++
++    expect(getWebdavStatus(signature)).toBe('unknown')
++    expect(storage.getItem(WEBDAV_STATUS_KEY)).toBeNull()
++  })
++
++  it('clears unknown schema versions and explicit invalidation', () => {
++    const storage = createStorage()
++    vi.stubGlobal('localStorage', storage)
++    vi.spyOn(Date, 'now').mockReturnValue(NOW)
++    const signature = buildWebdavSignature(config)
++
++    storage.setItem(
++      WEBDAV_STATUS_KEY,
++      JSON.stringify({
++        version: WEBDAV_STATUS_SCHEMA_VERSION + 1,
++        signature,
++        status: 'ready',
++        updatedAt: NOW,
++      }),
++    )
++    expect(getWebdavStatus(signature)).toBe('unknown')
++    expect(storage.getItem(WEBDAV_STATUS_KEY)).toBeNull()
++
++    setWebdavStatus(signature, 'ready')
++    clearWebdavStatus()
++    expect(storage.getItem(WEBDAV_STATUS_KEY)).toBeNull()
++  })
++
++  it('removes status for an empty configuration or explicit unknown state', () => {
++    const storage = createStorage()
++    vi.stubGlobal('localStorage', storage)
++    vi.spyOn(Date, 'now').mockReturnValue(NOW)
++    const signature = buildWebdavSignature(config)
++
++    setWebdavStatus(signature, 'ready')
++    expect(getWebdavStatus('')).toBe('unknown')
++    expect(storage.getItem(WEBDAV_STATUS_KEY)).toBeNull()
++
++    setWebdavStatus(signature, 'ready')
++    setWebdavStatus(signature, 'unknown')
++    expect(storage.getItem(WEBDAV_STATUS_KEY)).toBeNull()
++    expect(
++      buildWebdavSignature({ webdav_password: config.webdav_password }),
++    ).toBe('')
++  })
++
++  it('clears an empty stored value as corrupted data', () => {
++    const storage = createStorage()
++    vi.stubGlobal('localStorage', storage)
++    const signature = buildWebdavSignature(config)
++
++    storage.setItem(WEBDAV_STATUS_KEY, '')
++
++    expect(getWebdavStatus(signature)).toBe('unknown')
++    expect(storage.getItem(WEBDAV_STATUS_KEY)).toBeNull()
++  })
++
++  it('does not write a legacy password-bearing signature', () => {
++    const storage = createStorage()
++    vi.stubGlobal('localStorage', storage)
++    const legacySignature = JSON.stringify([
++      config.webdav_url,
++      config.webdav_username,
++      config.webdav_password,
++    ])
++
++    setWebdavStatus(legacySignature, 'ready')
++
++    expect(storage.getItem(WEBDAV_STATUS_KEY)).toBeNull()
++  })
++
++  it('treats a throwing localStorage getter as unavailable', () => {
++    const signature = buildWebdavSignature(config)
++    const originalDescriptor = Object.getOwnPropertyDescriptor(
++      globalThis,
++      'localStorage',
++    )
++    Object.defineProperty(globalThis, 'localStorage', {
++      configurable: true,
++      get() {
++        throw new Error('storage is unavailable')
++      },
++    })
++
++    try {
++      expect(getWebdavStatus(signature)).toBe('unknown')
++      expect(() => clearWebdavStatus()).not.toThrow()
++      expect(() => setWebdavStatus(signature, 'ready')).not.toThrow()
++    } finally {
++      if (originalDescriptor) {
++        Object.defineProperty(globalThis, 'localStorage', originalDescriptor)
++      } else {
++        Reflect.deleteProperty(globalThis, 'localStorage')
++      }
++    }
++  })
++})
+diff --git a/src/services/webdav-status.ts b/src/services/webdav-status.ts
+index 6261126..6fb8eb9 100644
+--- a/src/services/webdav-status.ts
++++ b/src/services/webdav-status.ts
+@@ -1,13 +1,16 @@
+ export type WebdavStatus = 'unknown' | 'ready' | 'failed'
+ 
++export const WEBDAV_STATUS_KEY = 'webdav_status_cache'
++export const WEBDAV_STATUS_SCHEMA_VERSION = 1
++export const WEBDAV_STATUS_TTL_MS = 5 * 60 * 1000
++
+ interface WebdavStatusCache {
++  version: typeof WEBDAV_STATUS_SCHEMA_VERSION
+   signature: string
+-  status: WebdavStatus
++  status: Exclude<WebdavStatus, 'unknown'>
+   updatedAt: number
+ }
+ 
+-const WEBDAV_STATUS_KEY = 'webdav_status_cache'
+-
+ export const buildWebdavSignature = (
+   verge?: Pick<
+     IVergeConfig,
+@@ -16,44 +19,131 @@ export const buildWebdavSignature = (
+ ) => {
+   const url = verge?.webdav_url?.trim() ?? ''
+   const username = verge?.webdav_username?.trim() ?? ''
+-  const password = verge?.webdav_password ?? ''
+ 
+-  if (!url && !username && !password) return ''
++  if (!url || !username) return ''
++
++  return JSON.stringify([url, username])
++}
++
++const isPasswordFreeSignature = (value: unknown): value is string => {
++  if (typeof value !== 'string') return false
++
++  try {
++    const parts: unknown = JSON.parse(value)
++    return (
++      Array.isArray(parts) &&
++      parts.length === 2 &&
++      parts.every((part) => typeof part === 'string')
++    )
++  } catch {
++    return false
++  }
++}
++
++const isRecord = (value: unknown): value is Record<string, unknown> =>
++  typeof value === 'object' && value !== null && !Array.isArray(value)
++
++const isWebdavStatusCache = (value: unknown): value is WebdavStatusCache => {
++  if (!isRecord(value)) return false
++
++  const keys = Object.keys(value)
++  if (
++    keys.length !== 4 ||
++    !['version', 'signature', 'status', 'updatedAt'].every((key) =>
++      keys.includes(key),
++    )
++  ) {
++    return false
++  }
+ 
+-  return JSON.stringify([url, username, password])
++  return (
++    value.version === WEBDAV_STATUS_SCHEMA_VERSION &&
++    isPasswordFreeSignature(value.signature) &&
++    (value.status === 'ready' || value.status === 'failed') &&
++    typeof value.updatedAt === 'number'
++  )
++}
++
++const isValidTimestamp = (value: unknown, now: number) =>
++  typeof value === 'number' &&
++  Number.isInteger(value) &&
++  Number.isFinite(value) &&
++  value > 0 &&
++  value <= now &&
++  now - value <= WEBDAV_STATUS_TTL_MS
++
++const getStorage = (): Storage | null => {
++  try {
++    return globalThis.localStorage ?? null
++  } catch {
++    return null
++  }
+ }
+ 
+-const canUseStorage = () => typeof localStorage !== 'undefined'
++export const clearWebdavStatus = () => {
++  const storage = getStorage()
++  if (!storage) return
++
++  try {
++    storage.removeItem(WEBDAV_STATUS_KEY)
++  } catch {
++    // Storage can be unavailable in private browsing or when quota is denied.
++  }
++}
+ 
+ export const getWebdavStatus = (signature: string): WebdavStatus => {
+-  if (!signature || !canUseStorage()) return 'unknown'
++  if (!signature || !isPasswordFreeSignature(signature)) {
++    clearWebdavStatus()
++    return 'unknown'
++  }
++  const storage = getStorage()
++  if (!storage) return 'unknown'
+ 
+-  const raw = localStorage.getItem(WEBDAV_STATUS_KEY)
+-  if (!raw) return 'unknown'
++  let raw: string | null
++  try {
++    raw = storage.getItem(WEBDAV_STATUS_KEY)
++  } catch {
++    return 'unknown'
++  }
++  if (raw === null) return 'unknown'
+ 
+   try {
+-    const data = JSON.parse(raw) as Partial<WebdavStatusCache>
+-    if (!data || data.signature !== signature) return 'unknown'
+-    return data.status === 'ready' || data.status === 'failed'
+-      ? data.status
+-      : 'unknown'
++    const data: unknown = JSON.parse(raw)
++    if (!isWebdavStatusCache(data) || data.signature !== signature) {
++      clearWebdavStatus()
++      return 'unknown'
++    }
++
++    if (!isValidTimestamp(data.updatedAt, Date.now())) {
++      clearWebdavStatus()
++      return 'unknown'
++    }
++
++    return data.status
+   } catch {
++    clearWebdavStatus()
+     return 'unknown'
+   }
+ }
+ 
+ export const setWebdavStatus = (signature: string, status: WebdavStatus) => {
+-  if (!canUseStorage()) return
+-  if (!signature) {
+-    localStorage.removeItem(WEBDAV_STATUS_KEY)
++  if (!signature || !isPasswordFreeSignature(signature) || status === 'unknown') {
++    clearWebdavStatus()
+     return
+   }
++  const storage = getStorage()
++  if (!storage) return
+ 
+   const payload: WebdavStatusCache = {
++    version: WEBDAV_STATUS_SCHEMA_VERSION,
+     signature,
+     status,
+     updatedAt: Date.now(),
+   }
+ 
+-  localStorage.setItem(WEBDAV_STATUS_KEY, JSON.stringify(payload))
++  try {
++    storage.setItem(WEBDAV_STATUS_KEY, JSON.stringify(payload))
++  } catch {
++    // Storage can be unavailable in private browsing or when quota is denied.
++  }
+ }
+diff --git a/src/utils/monaco-worker-ignore.ts b/src/utils/monaco-worker-ignore.ts
+new file mode 100644
+index 0000000..980158d
+--- /dev/null
++++ b/src/utils/monaco-worker-ignore.ts
+@@ -0,0 +1,38 @@
++// These warnings are safe to ignore: they occur when Monaco models or workers are manually disposed.
++const ignoredGlobalErrorMessages = [
++  "Missing requestHandler or method:",
++  "Could not create web worker(s). Falling back to loading web worker code in main thread",
++  "Cannot use 'in' operator to search for 'then' in undefined",
++];
++
++const isIgnoredMessage = (message: string) =>
++  ignoredGlobalErrorMessages.some((snippet) => message.includes(snippet));
++
++export const isIgnoredMonacoWorkerError = (reason: unknown) => {
++  const message = String(
++    reason instanceof Error ? reason.message : (reason ?? ""),
++  );
++  return isIgnoredMessage(message);
++};
++
++const shouldIgnoreConsoleArgs = (args: unknown[]) =>
++  args.some((arg) => {
++    const message =
++      typeof arg === "string" ? arg : arg instanceof Error ? arg.message : "";
++    return isIgnoredMessage(message);
++  });
++
++export const patchMonacoWorkerConsole = () => {
++  const originalWarn = console.warn;
++  const originalError = console.error;
++
++  console.warn = (...args) => {
++    if (shouldIgnoreConsoleArgs(args)) return;
++    originalWarn(...args);
++  };
++
++  console.error = (...args) => {
++    if (shouldIgnoreConsoleArgs(args)) return;
++    originalError(...args);
++  };
++};
+diff --git a/src/utils/normalize-epoch.test.ts b/src/utils/normalize-epoch.test.ts
+new file mode 100644
+index 0000000..8c9ecfa
+--- /dev/null
++++ b/src/utils/normalize-epoch.test.ts
+@@ -0,0 +1,28 @@
++import { describe, expect, it } from "vitest";
++
++import {
++  normalizeEpochToMs,
++  normalizePlausibleEpochToMs,
++} from "./normalize-epoch";
++
++describe("normalizeEpochToMs", () => {
++  it("normalizes seconds to milliseconds", () => {
++    expect(normalizeEpochToMs(1_741_848_000)).toBe(1_741_848_000_000);
++  });
++
++  it("keeps millisecond timestamps unchanged", () => {
++    expect(normalizeEpochToMs(1_741_848_000_000)).toBe(1_741_848_000_000);
++  });
++});
++
++describe("normalizePlausibleEpochToMs", () => {
++  it("keeps current-era timestamps", () => {
++    expect(normalizePlausibleEpochToMs(1_741_848_000_000)).toBe(
++      1_741_848_000_000,
++    );
++  });
++
++  it("rejects implausibly large future timestamps", () => {
++    expect(normalizePlausibleEpochToMs(1_741_848_000_000_000)).toBe(0);
++  });
++});
+diff --git a/src/utils/normalize-epoch.ts b/src/utils/normalize-epoch.ts
+new file mode 100644
+index 0000000..acaecfa
+--- /dev/null
++++ b/src/utils/normalize-epoch.ts
+@@ -0,0 +1,20 @@
++const MILLISECOND_EPOCH_THRESHOLD = 1e11;
++const MAX_REASONABLE_EPOCH_MS = Date.UTC(2100, 0, 1);
++
++export const normalizeEpochToMs = (value?: number | null) => {
++  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
++    return 0;
++  }
++
++  // Some runtimes return epoch seconds while the LazyCat web runtime already
++  // returns epoch milliseconds for profile.updated.
++  return value >= MILLISECOND_EPOCH_THRESHOLD ? value : value * 1000;
++};
++
++export const normalizePlausibleEpochToMs = (value?: number | null) => {
++  const normalized = normalizeEpochToMs(value);
++  if (!normalized || normalized > MAX_REASONABLE_EPOCH_MS) {
++    return 0;
++  }
++  return normalized;
++};
+diff --git a/src/utils/open-external-url.ts b/src/utils/open-external-url.ts
+index da912c6..7c84f48 100644
+--- a/src/utils/open-external-url.ts
++++ b/src/utils/open-external-url.ts
+@@ -1,4 +1,4 @@
+-import { openUrl } from '@tauri-apps/plugin-opener'
++const openUrl = async (url: string) => { window.open(url, '_blank', 'noopener,noreferrer') }
+ 
+ export async function openExternalUrl(raw: string) {
+   const url = new URL(raw.trim())
+diff --git a/src/utils/parse-clash-log.test.ts b/src/utils/parse-clash-log.test.ts
+new file mode 100644
+index 0000000..d407d72
+--- /dev/null
++++ b/src/utils/parse-clash-log.test.ts
+@@ -0,0 +1,63 @@
++import { describe, expect, it } from "vitest";
++
++import { parseClashLogLine, parseClashLogLines } from "./parse-clash-log";
++
++describe("parseClashLogLine", () => {
++  it("parses Mihomo journal lines into ILogItem", () => {
++    expect(
++      parseClashLogLine(
++        'time="2026-03-12T15:16:32.190504926+08:00" level=info msg="Start initial configuration in progress"',
++      ),
++    ).toEqual({
++      time: "03-12 15:16:32",
++      type: "info",
++      payload: "Start initial configuration in progress",
++    });
++  });
++
++  it("normalizes warn and err levels", () => {
++    expect(
++      parseClashLogLine(
++        'time="2026-03-12T15:16:32.190504926+08:00" level=warn msg="warn line"',
++      ),
++    )?.toMatchObject({ type: "warning" });
++    expect(
++      parseClashLogLine(
++        'time="2026-03-12T15:16:32.190504926+08:00" level=err msg="err line"',
++      ),
++    )?.toMatchObject({ type: "error" });
++  });
++
++  it("ignores systemd and malformed lines", () => {
++    expect(
++      parseClashLogLine(
++        "Started mihomo.service - Mihomo (Clash Meta).",
++      ),
++    ).toBeNull();
++    expect(parseClashLogLine("")).toBeNull();
++    expect(parseClashLogLine("not a clash log")).toBeNull();
++  });
++});
++
++describe("parseClashLogLines", () => {
++  it("keeps only parseable Mihomo lines", () => {
++    expect(
++      parseClashLogLines([
++        'time="2026-03-12T15:16:32.190504926+08:00" level=info msg="line 1"',
++        "Started mihomo.service - Mihomo (Clash Meta).",
++        'time="2026-03-12T15:16:33.190504926+08:00" level=warning msg="line 2"',
++      ]),
++    ).toEqual([
++      {
++        time: "03-12 15:16:32",
++        type: "info",
++        payload: "line 1",
++      },
++      {
++        time: "03-12 15:16:33",
++        type: "warning",
++        payload: "line 2",
++      },
++    ]);
++  });
++});
+diff --git a/src/utils/parse-clash-log.ts b/src/utils/parse-clash-log.ts
+new file mode 100644
+index 0000000..32db85d
+--- /dev/null
++++ b/src/utils/parse-clash-log.ts
+@@ -0,0 +1,44 @@
++import dayjs from "dayjs";
++
++const MIHOMO_JOURNAL_LINE =
++  /^time="(.+?)"\s+level=(debug|info|warning|warn|error|err)\s+msg="([\s\S]*?)"$/i;
++
++const LEVEL_ALIAS: Record<string, ILogItem["type"]> = {
++  debug: "debug",
++  info: "info",
++  warning: "warning",
++  warn: "warning",
++  error: "error",
++  err: "error",
++};
++
++export const parseClashLogLine = (line: string): ILogItem | null => {
++  const trimmed = String(line || "").trim();
++  if (!trimmed) return null;
++
++  const match = trimmed.match(MIHOMO_JOURNAL_LINE);
++  if (!match) return null;
++
++  const [, rawTime, rawLevel, payload] = match;
++  const type = LEVEL_ALIAS[rawLevel.toLowerCase()];
++  const parsedTime = dayjs(rawTime);
++
++  if (!type || !parsedTime.isValid()) {
++    return null;
++  }
++
++  return {
++    time: parsedTime.format("MM-DD HH:mm:ss"),
++    type,
++    payload,
++  };
++};
++
++export const parseClashLogLines = (lines: string[]): ILogItem[] =>
++  lines.reduce<ILogItem[]>((acc, line) => {
++    const parsed = parseClashLogLine(line);
++    if (parsed) {
++      acc.push(parsed);
++    }
++    return acc;
++  }, []);

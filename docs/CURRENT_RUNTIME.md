@@ -18,12 +18,20 @@
 
 ## 上游版本
 
-- Dashboard 基于 Clash Verge Rev `v2.5.8`，WebPort `2.5.8-webport.0`，LPK `0.4.0`。
+- Dashboard 基于 Clash Verge Rev `v2.6.0`，WebPort `2.6.0-webport.0`，LPK `0.5.0`。
 - Web adapter 将 controller 与活动 YAML 转换为上游 ProxyView v1，保留 provider 来源与同名节点顺序；配置 degraded 时保留最后成功快照。
 - 运行状态来自宿主机 controller，系统代理、sidecar 和桌面服务安装保持禁用。
-- Mihomo core 默认固定为稳定版 `v1.19.33`（2026-10-21 发布）。
+- Mihomo core 默认固定为稳定版 `v1.19.36`（2026-12-24 发布）。
 - 核心升级仍通过共享 updater 校验 release digest、架构、版本与现有配置，并保留自动回滚。
 - 仓库版本与目标机已安装版本分别核实；LPK 不包含宿主机核心。
+
+### Web 控制台与宿主机分工
+
+- 连接页支持 TCP、UDP 筛选，从详情可按域名、进程路径或名称、源和目标网段添加规则。切换页面时会保留协议筛选和日志、连接、规则的搜索条件，整页刷新后重置。
+- 每个订阅的 `option.rules` 指向虚拟标识 `lzc-rules:<uid>`。`read_profile_file` 返回扩展的 JSON 快照，`save_profile_rules` 在写锁内比对 `expected`，从连接详情提交时还校验 `requireActive`。扩展保存在订阅元数据中，刷新不覆盖原有编辑。仅在生成运行配置时合并 `prepend`、`delete` 和 `append`，应用失败恢复旧配置和元数据。只支持显式的单行规则列表和 flow 列表，复杂 YAML 应先展开。
+- 规则模式下选择子组节点时，如果没有规则通过当前选择链到达该组，可以让配置顺序中的首个父选择组自动跟随。可在杂项设置中关闭。进入全局模式时只替换未经手选的默认 `DIRECT` 或 `REJECT`，保留活动订阅中已记录的手动选择。
+- 远程订阅下载默认上限为 4 MiB。Verge API 的 `MIHOMO_VERGE_PROFILE_MAX_BYTES` 对原始响应及 gzip 解压结果都生效。同源 fetchproxy 的 `MAX_BYTES` 默认值也为 4 MiB。
+- IP 信息和解锁探测由宿主机经本机代理执行。Muse AI 单项检测不借用通用 IP 探测的地区。动态代理链未接入宿主机，Web 会明确拒绝启用。已有订阅定义的代理链由 Mihomo 处理。
 
 ## 当前推荐基线
 
@@ -38,6 +46,8 @@
 - 可选：`172.18.0.1:17896` 作为固定节点容器入口（`127.0.0.1:7896` listener 由 overlay 生成）
 
 端口设置保存时同步 GUI 配置与运行覆盖层；可选端口的启用状态参与生成 Mihomo 配置，应用失败时恢复两份设置。
+
+全新状态只从各自配置段读取显式的 `enable`，缺失时 TUN 和 DNS 均关闭。Web 不提供桌面版按订阅的 DNS 开关，显示宿主机的共用状态。仅升级核心时保留现有配置，验收时分别检查配置、实际监听及系统解析路径。
 
 ## 运行时恢复与健康契约
 

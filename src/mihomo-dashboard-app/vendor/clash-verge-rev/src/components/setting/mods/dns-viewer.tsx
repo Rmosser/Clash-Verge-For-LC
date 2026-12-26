@@ -1,5 +1,9 @@
+import { webDnsScope } from '@root/browser/dns-config'
+import { isLzcWebRuntime } from '@root/browser/runtime'
+import { readOptionalDnsString, assignOptionalDnsString } from '@root/browser/dns-config'
 import { RestartAltRounded } from '@mui/icons-material'
 import {
+  Alert,
   Box,
   Button,
   FormControl,
@@ -12,30 +16,35 @@ import {
   TextField,
   Typography,
 } from '@mui/material'
-import { invoke } from '@tauri-apps/api/core'
 import { useLockFn } from 'ahooks'
-import yaml from 'js-yaml'
+import * as yaml from 'js-yaml'
+import { isEqual, isPlainObject } from 'lodash-es'
 import type { Ref } from 'react'
-import {
-  useCallback,
-  useEffect,
-  useImperativeHandle,
-  useReducer,
-  useRef,
-  useState,
-} from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
-  assignOptionalDnsString,
-  readOptionalDnsString,
-} from '@root/browser/dns-config'
-import { BaseDialog, DialogRef, MonacoEditor, Switch } from '@/components/base'
+  BaseDialog,
+  type DialogRef,
+  MonacoEditor,
+  Switch,
+} from '@/components/base'
 import { useClash } from '@/hooks/use-clash'
+import { useProfiles } from '@/hooks/use-profiles'
+import { useVerge } from '@/hooks/use-verge'
+import {
+  applyDnsConfig,
+  getDnsConfigContent,
+  saveDnsConfig,
+  validateDnsConfig,
+} from '@/services/cmds'
+import { mutate } from '@/services/mutate'
 import { showNotice } from '@/services/notice-service'
 import { useThemeMode } from '@/services/states'
 import type { MonacoEditorInstance } from '@/types/monaco'
-import getSystem from '@/utils/get-system'
+import { MONACO_FONT_FAMILY } from '@/utils/font-family'
+
+import { useSettingDialog } from '../settings-search-context'
 
 const Item = styled(ListItem)(() => ({
   padding: '5px 2px',
@@ -46,6 +55,25 @@ const Item = styled(ListItem)(() => ({
   },
 }))
 
+// Static editor settings; a per-render object would re-trigger Monaco's
+// updateOptions and listener resubscription on every keystroke. The minimap
+// depends on the live window width and is applied at editor mount instead.
+const MONACO_OPTIONS = {
+  tabSize: 2,
+  mouseWheelZoom: true,
+  quickSuggestions: {
+    strings: true,
+    comments: true,
+    other: true,
+  },
+  padding: {
+    top: 33,
+  },
+  fontFamily: MONACO_FONT_FAMILY,
+  fontLigatures: false,
+  smoothScrolling: true,
+} as const
+
 type NameserverPolicy = Record<string, any>
 
 function parseNameserverPolicy(str: string): NameserverPolicy {
@@ -53,9 +81,9 @@ function parseNameserverPolicy(str: string): NameserverPolicy {
   if (!str) return result
 
   const ruleRegex = /\s*([^=]+?)\s*=\s*([^,]+)(?:,|$)/g
-  let match: RegExpExecArray | null
+  const matchs = [...str.matchAll(ruleRegex)]
 
-  while ((match = ruleRegex.exec(str)) !== null) {
+  matchs.forEach((match) => {
     const [, domainsPart, serversPart] = match
 
     const domains = [domainsPart.trim()]
@@ -64,7 +92,7 @@ function parseNameserverPolicy(str: string): NameserverPolicy {
     domains.forEach((domain) => {
       result[domain] = servers
     })
-  }
+  })
 
   return result
 }
@@ -131,12 +159,12 @@ function parseList(str: string): string[] {
     .filter(Boolean)
 }
 
-// 默认DNS配置
 const DEFAULT_DNS_CONFIG = {
   enable: true,
   listen: ':53',
   'enhanced-mode': 'fake-ip' as 'fake-ip' | 'redir-host',
   'fake-ip-range': '198.18.0.1/16',
+  'fake-ip-range6': 'fdfe:dcba:9876::1/64',
   'fake-ip-filter-mode': 'blacklist' as 'blacklist' | 'whitelist',
   'prefer-h3': false,
   'respect-rules': false,
@@ -169,11 +197,7 @@ const DEFAULT_DNS_CONFIG = {
   ],
   fallback: [],
   'nameserver-policy': {},
-  'proxy-server-nameserver': [
-    'https://doh.pub/dns-query',
-    'https://dns.alidns.com/dns-query',
-    'tls://223.5.5.5',
-  ],
+  'proxy-server-nameserver': [],
   'direct-nameserver': [],
   'direct-nameserver-follow-policy': false,
   'fallback-filter': {
@@ -184,283 +208,280 @@ const DEFAULT_DNS_CONFIG = {
   },
 }
 
+type DnsFormValues = {
+  enable: boolean
+  listen: string
+  enhancedMode: 'fake-ip' | 'redir-host'
+  fakeIpRange: string
+  fakeIpRange6: string
+  fakeIpFilterMode: 'blacklist' | 'whitelist'
+  preferH3: boolean
+  respectRules: boolean
+  useHosts: boolean
+  useSystemHosts: boolean
+  ipv6: boolean
+  fakeIpFilter: string
+  nameserver: string
+  fallback: string
+  defaultNameserver: string
+  proxyServerNameserver: string
+  directNameserver: string
+  directNameserverFollowPolicy: boolean
+  fallbackGeoip: boolean
+  fallbackGeoipCode: string
+  fallbackIpcidr: string
+  fallbackDomain: string
+  nameserverPolicy: string
+  hosts: string // hosts设置，独立于dns
+}
+
+const DEFAULT_FORM_VALUES: DnsFormValues = {
+  enable: DEFAULT_DNS_CONFIG.enable,
+  listen: DEFAULT_DNS_CONFIG.listen,
+  enhancedMode: DEFAULT_DNS_CONFIG['enhanced-mode'],
+  fakeIpRange: DEFAULT_DNS_CONFIG['fake-ip-range'],
+  fakeIpRange6: DEFAULT_DNS_CONFIG['fake-ip-range6'],
+  fakeIpFilterMode: DEFAULT_DNS_CONFIG['fake-ip-filter-mode'],
+  preferH3: DEFAULT_DNS_CONFIG['prefer-h3'],
+  respectRules: DEFAULT_DNS_CONFIG['respect-rules'],
+  useHosts: DEFAULT_DNS_CONFIG['use-hosts'],
+  useSystemHosts: DEFAULT_DNS_CONFIG['use-system-hosts'],
+  ipv6: DEFAULT_DNS_CONFIG.ipv6,
+  fakeIpFilter: DEFAULT_DNS_CONFIG['fake-ip-filter'].join(', '),
+  defaultNameserver: DEFAULT_DNS_CONFIG['default-nameserver'].join(', '),
+  nameserver: DEFAULT_DNS_CONFIG.nameserver.join(', '),
+  fallback: DEFAULT_DNS_CONFIG.fallback.join(', '),
+  proxyServerNameserver:
+    DEFAULT_DNS_CONFIG['proxy-server-nameserver']?.join(', ') || '',
+  directNameserver: DEFAULT_DNS_CONFIG['direct-nameserver']?.join(', ') || '',
+  directNameserverFollowPolicy:
+    DEFAULT_DNS_CONFIG['direct-nameserver-follow-policy'] || false,
+  fallbackGeoip: DEFAULT_DNS_CONFIG['fallback-filter'].geoip,
+  fallbackGeoipCode: DEFAULT_DNS_CONFIG['fallback-filter']['geoip-code'],
+  fallbackIpcidr:
+    DEFAULT_DNS_CONFIG['fallback-filter'].ipcidr?.join(', ') || '',
+  fallbackDomain:
+    DEFAULT_DNS_CONFIG['fallback-filter'].domain?.join(', ') || '',
+  nameserverPolicy: '',
+  hosts: '',
+}
+
+const DEFAULT_CONFIG = { dns: DEFAULT_DNS_CONFIG, hosts: {} }
+
+function buildDnsConfig(values: DnsFormValues) {
+  return {
+    enable: values.enable,
+    listen: values.listen,
+    'enhanced-mode': values.enhancedMode,
+    'fake-ip-range': values.fakeIpRange,
+    'fake-ip-range6': values.fakeIpRange6,
+    'fake-ip-filter-mode': values.fakeIpFilterMode,
+    'prefer-h3': values.preferH3,
+    'respect-rules': values.respectRules,
+    'use-hosts': values.useHosts,
+    'use-system-hosts': values.useSystemHosts,
+    ipv6: values.ipv6,
+    'fake-ip-filter': parseList(values.fakeIpFilter),
+    'default-nameserver': parseList(values.defaultNameserver),
+    nameserver: parseList(values.nameserver),
+    'nameserver-policy': parseNameserverPolicy(values.nameserverPolicy),
+    'direct-nameserver-follow-policy': values.directNameserverFollowPolicy,
+    'fallback-filter': {
+      geoip: values.fallbackGeoip,
+      'geoip-code': values.fallbackGeoipCode,
+      ipcidr: parseList(values.fallbackIpcidr),
+      domain: parseList(values.fallbackDomain),
+    },
+
+    fallback: parseList(values.fallback),
+    'proxy-server-nameserver': parseList(values.proxyServerNameserver),
+    'direct-nameserver': parseList(values.directNameserver),
+  }
+}
+
+function changedFields(
+  before: Record<string, unknown>,
+  after: Record<string, unknown>,
+) {
+  return Object.fromEntries(
+    Object.entries(after).filter(
+      ([key, value]) => !isEqual(before[key], value),
+    ),
+  )
+}
+
+function isLegacyDnsConfig(config: Record<string, any>) {
+  return (
+    !Object.hasOwn(config, 'dns') &&
+    Object.keys(config).some((key) => key !== 'hosts')
+  )
+}
+
 export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
   const { t } = useTranslation()
-  const { clash, mutateClash } = useClash()
+  const { mutateClash } = useClash()
+  const { verge } = useVerge()
+  const { current: currentProfile } = useProfiles()
+  const webDns = isLzcWebRuntime()
+  const dnsEnabled = webDns
+    ? !!verge?.enable_dns_settings
+    : currentProfile
+      ? (verge?.profile_dns_settings?.[currentProfile.uid!]?.enabled ??
+        verge?.enable_dns_settings ??
+        false)
+      : false
   const themeMode = useThemeMode()
 
   const [open, setOpen] = useState(false)
+  const [initializing, setInitializing] = useState(false)
   const [visualization, setVisualization] = useState(true)
-  const skipYamlSyncRef = useRef(false)
   const editorRef = useRef<MonacoEditorInstance | null>(null)
-  const [values, setValues] = useState<{
-    enable: boolean
-    listen: string
-    enhancedMode: 'fake-ip' | 'redir-host'
-    fakeIpRange: string
-    fakeIpRange6: string
-    fakeIpFilterMode: 'blacklist' | 'whitelist'
-    preferH3: boolean
-    respectRules: boolean
-    useHosts: boolean
-    useSystemHosts: boolean
-    ipv6: boolean
-    fakeIpFilter: string
-    nameserver: string
-    fallback: string
-    defaultNameserver: string
-    proxyServerNameserver: string
-    directNameserver: string
-    directNameserverFollowPolicy: boolean
-    fallbackGeoip: boolean
-    fallbackGeoipCode: string
-    fallbackIpcidr: string
-    fallbackDomain: string
-    nameserverPolicy: string
-    hosts: string // hosts设置，独立于dns
+  const [values, setValues] = useState<DnsFormValues>(DEFAULT_FORM_VALUES)
+  const [yamlContent, setYamlContent] = useState('')
+  const loadIdRef = useRef(0)
+  const baselineRef = useRef<{
+    config: Record<string, any>
+    values: DnsFormValues
   }>({
-    enable: DEFAULT_DNS_CONFIG.enable,
-    listen: DEFAULT_DNS_CONFIG.listen,
-    enhancedMode: DEFAULT_DNS_CONFIG['enhanced-mode'],
-    fakeIpRange: DEFAULT_DNS_CONFIG['fake-ip-range'],
-    fakeIpRange6: '',
-    fakeIpFilterMode: DEFAULT_DNS_CONFIG['fake-ip-filter-mode'],
-    preferH3: DEFAULT_DNS_CONFIG['prefer-h3'],
-    respectRules: DEFAULT_DNS_CONFIG['respect-rules'],
-    useHosts: DEFAULT_DNS_CONFIG['use-hosts'],
-    useSystemHosts: DEFAULT_DNS_CONFIG['use-system-hosts'],
-    ipv6: DEFAULT_DNS_CONFIG.ipv6,
-    fakeIpFilter: DEFAULT_DNS_CONFIG['fake-ip-filter'].join(', '),
-    defaultNameserver: DEFAULT_DNS_CONFIG['default-nameserver'].join(', '),
-    nameserver: DEFAULT_DNS_CONFIG.nameserver.join(', '),
-    fallback: DEFAULT_DNS_CONFIG.fallback.join(', '),
-    proxyServerNameserver:
-      DEFAULT_DNS_CONFIG['proxy-server-nameserver']?.join(', ') || '',
-    directNameserver: DEFAULT_DNS_CONFIG['direct-nameserver']?.join(', ') || '',
-    directNameserverFollowPolicy:
-      DEFAULT_DNS_CONFIG['direct-nameserver-follow-policy'] || false,
-    fallbackGeoip: DEFAULT_DNS_CONFIG['fallback-filter'].geoip,
-    fallbackGeoipCode: DEFAULT_DNS_CONFIG['fallback-filter']['geoip-code'],
-    fallbackIpcidr:
-      DEFAULT_DNS_CONFIG['fallback-filter'].ipcidr?.join(', ') || '',
-    fallbackDomain:
-      DEFAULT_DNS_CONFIG['fallback-filter'].domain?.join(', ') || '',
-    nameserverPolicy: '',
-    hosts: '',
+    config: DEFAULT_CONFIG,
+    values: DEFAULT_FORM_VALUES,
   })
 
-  // 用于YAML编辑模式
-  const [yamlContent, setYamlContent] = useReducer(
-    (_: string, next: string) => next,
-    '',
-  )
-
-  // 从配置对象更新表单值
-  const updateValuesFromConfig = useCallback(
-    (config: any) => {
-      if (!config) return
-
-      const dnsConfig = config.dns || {}
-      const hostsConfig = config.hosts || {}
-
-      const enhancedMode =
-        dnsConfig['enhanced-mode'] || DEFAULT_DNS_CONFIG['enhanced-mode']
-      const validEnhancedMode =
-        enhancedMode === 'fake-ip' || enhancedMode === 'redir-host'
-          ? enhancedMode
-          : DEFAULT_DNS_CONFIG['enhanced-mode']
-
-      const fakeIpFilterMode =
-        dnsConfig['fake-ip-filter-mode'] ||
-        DEFAULT_DNS_CONFIG['fake-ip-filter-mode']
-      const validFakeIpFilterMode =
-        fakeIpFilterMode === 'blacklist' || fakeIpFilterMode === 'whitelist'
-          ? fakeIpFilterMode
-          : DEFAULT_DNS_CONFIG['fake-ip-filter-mode']
-
-      setValues({
-        enable: dnsConfig.enable ?? DEFAULT_DNS_CONFIG.enable,
-        listen: dnsConfig.listen ?? DEFAULT_DNS_CONFIG.listen,
-        enhancedMode: validEnhancedMode,
-        fakeIpRange:
-          dnsConfig['fake-ip-range'] ?? DEFAULT_DNS_CONFIG['fake-ip-range'],
-        fakeIpRange6: readOptionalDnsString(dnsConfig['fake-ip-range6']),
-        fakeIpFilterMode: validFakeIpFilterMode,
-        preferH3: dnsConfig['prefer-h3'] ?? DEFAULT_DNS_CONFIG['prefer-h3'],
-        respectRules:
-          dnsConfig['respect-rules'] ?? DEFAULT_DNS_CONFIG['respect-rules'],
-        useHosts: dnsConfig['use-hosts'] ?? DEFAULT_DNS_CONFIG['use-hosts'],
-        useSystemHosts:
-          dnsConfig['use-system-hosts'] ??
-          DEFAULT_DNS_CONFIG['use-system-hosts'],
-        ipv6: dnsConfig.ipv6 ?? DEFAULT_DNS_CONFIG.ipv6,
-        fakeIpFilter:
-          dnsConfig['fake-ip-filter']?.join(', ') ??
-          DEFAULT_DNS_CONFIG['fake-ip-filter'].join(', '),
-        nameserver:
-          dnsConfig.nameserver?.join(', ') ??
-          DEFAULT_DNS_CONFIG.nameserver.join(', '),
-        fallback:
-          dnsConfig.fallback?.join(', ') ??
-          DEFAULT_DNS_CONFIG.fallback.join(', '),
-        defaultNameserver:
-          dnsConfig['default-nameserver']?.join(', ') ??
-          DEFAULT_DNS_CONFIG['default-nameserver'].join(', '),
-        proxyServerNameserver:
-          dnsConfig['proxy-server-nameserver']?.join(', ') ??
-          (DEFAULT_DNS_CONFIG['proxy-server-nameserver']?.join(', ') || ''),
-        directNameserver:
-          dnsConfig['direct-nameserver']?.join(', ') ??
-          (DEFAULT_DNS_CONFIG['direct-nameserver']?.join(', ') || ''),
-        directNameserverFollowPolicy:
-          dnsConfig['direct-nameserver-follow-policy'] ??
-          DEFAULT_DNS_CONFIG['direct-nameserver-follow-policy'],
-        fallbackGeoip:
-          dnsConfig['fallback-filter']?.geoip ??
-          DEFAULT_DNS_CONFIG['fallback-filter'].geoip,
-        fallbackGeoipCode:
-          dnsConfig['fallback-filter']?.['geoip-code'] ??
-          DEFAULT_DNS_CONFIG['fallback-filter']['geoip-code'],
-        fallbackIpcidr:
-          dnsConfig['fallback-filter']?.ipcidr?.join(', ') ??
-          DEFAULT_DNS_CONFIG['fallback-filter'].ipcidr.join(', '),
-        fallbackDomain:
-          dnsConfig['fallback-filter']?.domain?.join(', ') ??
-          DEFAULT_DNS_CONFIG['fallback-filter'].domain.join(', '),
-        nameserverPolicy:
-          formatNameserverPolicy(dnsConfig['nameserver-policy']) || '',
-        hosts: formatHosts(hostsConfig) || '',
-      })
-    },
-    [setValues],
-  )
-
-  const generateDnsConfig = useCallback(() => {
-    const dnsConfig: any = {
-      enable: values.enable,
-      listen: values.listen,
-      'enhanced-mode': values.enhancedMode,
-      'fake-ip-range': values.fakeIpRange,
-      'fake-ip-filter-mode': values.fakeIpFilterMode,
-      'prefer-h3': values.preferH3,
-      'respect-rules': values.respectRules,
-      'use-hosts': values.useHosts,
-      'use-system-hosts': values.useSystemHosts,
-      ipv6: values.ipv6,
-      'fake-ip-filter': parseList(values.fakeIpFilter),
-      'default-nameserver': parseList(values.defaultNameserver),
-      nameserver: parseList(values.nameserver),
-      'direct-nameserver-follow-policy': values.directNameserverFollowPolicy,
-      'fallback-filter': {
-        geoip: values.fallbackGeoip,
-        'geoip-code': values.fallbackGeoipCode,
-        ipcidr: parseList(values.fallbackIpcidr),
-        domain: parseList(values.fallbackDomain),
-      },
-
-      fallback: parseList(values.fallback),
-      'proxy-server-nameserver': parseList(values.proxyServerNameserver),
-      'direct-nameserver': parseList(values.directNameserver),
-    }
-    assignOptionalDnsString(dnsConfig, 'fake-ip-range6', values.fakeIpRange6)
-
-    const policy = parseNameserverPolicy(values.nameserverPolicy)
-    if (Object.keys(policy).length > 0) {
-      dnsConfig['nameserver-policy'] = policy
+  function buildVisualConfig() {
+    // Compare form projections: defaults and normalized lists are not edits.
+    const { config, values: initial } = baselineRef.current
+    const { 'fallback-filter': initialFilter, ...initialDns } =
+      buildDnsConfig(initial)
+    const { 'fallback-filter': filter, ...dns } = buildDnsConfig(values)
+    const changes = changedFields(initialDns, dns)
+    const filterChanges = changedFields(initialFilter, filter)
+    const legacy = isLegacyDnsConfig(config)
+    const originalDns = legacy ? config : config.dns
+    if (Object.keys(filterChanges).length) {
+      changes['fallback-filter'] = {
+        ...originalDns?.['fallback-filter'],
+        ...filterChanges,
+      }
     }
 
-    return dnsConfig
-  }, [values])
-
-  const updateYamlFromValues = useCallback(() => {
-    const config: Record<string, any> = {}
-
-    const dnsConfig = generateDnsConfig()
-    if (Object.keys(dnsConfig).length > 0) {
-      config.dns = dnsConfig
+    const next = { ...config }
+    if (Object.keys(changes).length) {
+      if (legacy) Object.assign(next, changes)
+      else next.dns = { ...originalDns, ...changes }
     }
-
-    const hosts = parseHosts(values.hosts)
-    if (Object.keys(hosts).length > 0) {
-      config.hosts = hosts
+    if (values.fakeIpRange6 !== initial.fakeIpRange6) {
+      assignOptionalDnsString(legacy ? next : next.dns, 'fake-ip-range6', values.fakeIpRange6)
     }
+    if (!isEqual(parseHosts(values.hosts), parseHosts(initial.hosts))) {
+      next.hosts = parseHosts(values.hosts)
+    }
+    return next
+  }
 
-    setYamlContent(yaml.dump(config, { forceQuotes: true }))
-  }, [generateDnsConfig, setYamlContent, values.hosts])
+  const updateValuesFromConfig = useCallback((config: Record<string, any>) => {
+    const dnsConfig = (isLegacyDnsConfig(config) ? config : config.dns) || {}
+    const hostsConfig = config.hosts || {}
 
-  // 重置为默认值
-  const resetToDefaults = useCallback(() => {
-    setValues({
-      enable: DEFAULT_DNS_CONFIG.enable,
-      listen: DEFAULT_DNS_CONFIG.listen,
-      enhancedMode: DEFAULT_DNS_CONFIG['enhanced-mode'],
-      fakeIpRange: DEFAULT_DNS_CONFIG['fake-ip-range'],
-      fakeIpRange6: '',
-      fakeIpFilterMode: DEFAULT_DNS_CONFIG['fake-ip-filter-mode'],
-      preferH3: DEFAULT_DNS_CONFIG['prefer-h3'],
-      respectRules: DEFAULT_DNS_CONFIG['respect-rules'],
-      useHosts: DEFAULT_DNS_CONFIG['use-hosts'],
-      useSystemHosts: DEFAULT_DNS_CONFIG['use-system-hosts'],
-      ipv6: DEFAULT_DNS_CONFIG.ipv6,
-      fakeIpFilter: DEFAULT_DNS_CONFIG['fake-ip-filter'].join(', '),
-      defaultNameserver: DEFAULT_DNS_CONFIG['default-nameserver'].join(', '),
-      nameserver: DEFAULT_DNS_CONFIG.nameserver.join(', '),
-      fallback: DEFAULT_DNS_CONFIG.fallback.join(', '),
+    const enhancedMode =
+      dnsConfig['enhanced-mode'] || DEFAULT_DNS_CONFIG['enhanced-mode']
+    const validEnhancedMode =
+      enhancedMode === 'fake-ip' || enhancedMode === 'redir-host'
+        ? enhancedMode
+        : DEFAULT_DNS_CONFIG['enhanced-mode']
+
+    const fakeIpFilterMode =
+      dnsConfig['fake-ip-filter-mode'] ||
+      DEFAULT_DNS_CONFIG['fake-ip-filter-mode']
+    const validFakeIpFilterMode =
+      fakeIpFilterMode === 'blacklist' || fakeIpFilterMode === 'whitelist'
+        ? fakeIpFilterMode
+        : DEFAULT_DNS_CONFIG['fake-ip-filter-mode']
+
+    const next: DnsFormValues = {
+      enable: dnsConfig.enable ?? DEFAULT_DNS_CONFIG.enable,
+      listen: dnsConfig.listen ?? DEFAULT_DNS_CONFIG.listen,
+      enhancedMode: validEnhancedMode,
+      fakeIpRange:
+        dnsConfig['fake-ip-range'] ?? DEFAULT_DNS_CONFIG['fake-ip-range'],
+      fakeIpRange6:
+        readOptionalDnsString(dnsConfig['fake-ip-range6']),
+      fakeIpFilterMode: validFakeIpFilterMode,
+      preferH3: dnsConfig['prefer-h3'] ?? DEFAULT_DNS_CONFIG['prefer-h3'],
+      respectRules:
+        dnsConfig['respect-rules'] ?? DEFAULT_DNS_CONFIG['respect-rules'],
+      useHosts: dnsConfig['use-hosts'] ?? DEFAULT_DNS_CONFIG['use-hosts'],
+      useSystemHosts:
+        dnsConfig['use-system-hosts'] ?? DEFAULT_DNS_CONFIG['use-system-hosts'],
+      ipv6: dnsConfig.ipv6 ?? DEFAULT_DNS_CONFIG.ipv6,
+      fakeIpFilter:
+        dnsConfig['fake-ip-filter']?.join(', ') ??
+        DEFAULT_DNS_CONFIG['fake-ip-filter'].join(', '),
+      nameserver:
+        dnsConfig.nameserver?.join(', ') ??
+        DEFAULT_DNS_CONFIG.nameserver.join(', '),
+      fallback:
+        dnsConfig.fallback?.join(', ') ??
+        DEFAULT_DNS_CONFIG.fallback.join(', '),
+      defaultNameserver:
+        dnsConfig['default-nameserver']?.join(', ') ??
+        DEFAULT_DNS_CONFIG['default-nameserver'].join(', '),
       proxyServerNameserver:
-        DEFAULT_DNS_CONFIG['proxy-server-nameserver']?.join(', ') || '',
+        dnsConfig['proxy-server-nameserver']?.join(', ') ??
+        (DEFAULT_DNS_CONFIG['proxy-server-nameserver']?.join(', ') || ''),
       directNameserver:
-        DEFAULT_DNS_CONFIG['direct-nameserver']?.join(', ') || '',
+        dnsConfig['direct-nameserver']?.join(', ') ??
+        (DEFAULT_DNS_CONFIG['direct-nameserver']?.join(', ') || ''),
       directNameserverFollowPolicy:
-        DEFAULT_DNS_CONFIG['direct-nameserver-follow-policy'] || false,
-      fallbackGeoip: DEFAULT_DNS_CONFIG['fallback-filter'].geoip,
-      fallbackGeoipCode: DEFAULT_DNS_CONFIG['fallback-filter']['geoip-code'],
+        dnsConfig['direct-nameserver-follow-policy'] ??
+        DEFAULT_DNS_CONFIG['direct-nameserver-follow-policy'],
+      fallbackGeoip:
+        dnsConfig['fallback-filter']?.geoip ??
+        DEFAULT_DNS_CONFIG['fallback-filter'].geoip,
+      fallbackGeoipCode:
+        dnsConfig['fallback-filter']?.['geoip-code'] ??
+        DEFAULT_DNS_CONFIG['fallback-filter']['geoip-code'],
       fallbackIpcidr:
-        DEFAULT_DNS_CONFIG['fallback-filter'].ipcidr?.join(', ') || '',
+        dnsConfig['fallback-filter']?.ipcidr?.join(', ') ??
+        DEFAULT_DNS_CONFIG['fallback-filter'].ipcidr.join(', '),
       fallbackDomain:
-        DEFAULT_DNS_CONFIG['fallback-filter'].domain?.join(', ') || '',
-      nameserverPolicy: '',
-      hosts: '',
-    })
-
-    updateYamlFromValues()
-  }, [setValues, updateYamlFromValues])
-
-  // 从YAML更新表单值
-  const updateValuesFromYaml = useCallback(() => {
-    try {
-      const parsedYaml = yaml.load(yamlContent) as any
-      if (!parsedYaml) return
-
-      skipYamlSyncRef.current = true
-      updateValuesFromConfig(parsedYaml)
-    } catch {
-      showNotice.error('settings.modals.dns.errors.invalidYaml')
+        dnsConfig['fallback-filter']?.domain?.join(', ') ??
+        DEFAULT_DNS_CONFIG['fallback-filter'].domain.join(', '),
+      nameserverPolicy:
+        formatNameserverPolicy(dnsConfig['nameserver-policy']) || '',
+      hosts: formatHosts(hostsConfig) || '',
     }
-  }, [yamlContent, updateValuesFromConfig])
+    baselineRef.current = { config, values: next }
+    setValues(next)
+  }, [])
 
-  useEffect(() => {
-    if (skipYamlSyncRef.current) {
-      skipYamlSyncRef.current = false
-      return
-    }
-    updateYamlFromValues()
-  }, [updateYamlFromValues])
+  const resetToDefaults = useCallback(() => {
+    updateValuesFromConfig(DEFAULT_CONFIG)
+    setYamlContent(yaml.dump(DEFAULT_CONFIG, { forceQuotes: true }))
+  }, [updateValuesFromConfig])
 
-  const latestUpdateValuesFromYamlRef = useRef(updateValuesFromYaml)
-  const latestUpdateYamlFromValuesRef = useRef(updateYamlFromValues)
+  const parseConfig = useCallback(
+    (content: string) => {
+      const config = yaml.load(content)
+      if (!isPlainObject(config)) {
+        throw new Error(t('settings.modals.dns.errors.invalid'))
+      }
+      return config as Record<string, any>
+    },
+    [t],
+  )
 
-  useEffect(() => {
-    latestUpdateValuesFromYamlRef.current = updateValuesFromYaml
-    latestUpdateYamlFromValuesRef.current = updateYamlFromValues
-  }, [updateValuesFromYaml, updateYamlFromValues])
-
-  useEffect(() => {
-    if (visualization) {
-      latestUpdateValuesFromYamlRef.current()
-    } else {
-      latestUpdateYamlFromValuesRef.current()
-    }
-  }, [visualization])
+  const updateValuesFromYaml = useCallback(
+    (content: string) => {
+      try {
+        updateValuesFromConfig(parseConfig(content))
+        return true
+      } catch {
+        showNotice.error('settings.modals.dns.errors.invalidYaml')
+        return false
+      }
+    },
+    [parseConfig, updateValuesFromConfig],
+  )
 
   useEffect(() => {
     return () => {
@@ -470,75 +491,42 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
   }, [])
 
   const initDnsConfig = useCallback(async () => {
-    try {
-      const dnsConfigExists = await invoke<boolean>(
-        'check_dns_config_exists',
-        {},
-      )
-
-      if (dnsConfigExists) {
-        const dnsConfig = await invoke<string>('get_dns_config_content', {})
-        const config = yaml.load(dnsConfig) as any
-
-        updateValuesFromConfig(config)
-        setYamlContent(dnsConfig)
-      } else {
-        resetToDefaults()
-      }
-    } catch (err) {
+    const id = ++loadIdRef.current
+    setInitializing(true)
+    const content = await getDnsConfigContent().catch((err) => {
       console.error('Failed to initialize DNS config', err)
+      return null
+    })
+    if (id !== loadIdRef.current) return
+    setInitializing(false)
+    if (content === null) {
       resetToDefaults()
+    } else {
+      setYamlContent(content)
+      if (!updateValuesFromYaml(content)) setVisualization(false)
     }
-  }, [resetToDefaults, setYamlContent, updateValuesFromConfig])
+  }, [resetToDefaults, updateValuesFromYaml])
 
-  useImperativeHandle(
-    ref,
-    () => ({
-      open: () => {
-        setOpen(true)
-        void initDnsConfig()
-      },
-      close: () => setOpen(false),
-    }),
-    [initDnsConfig],
-  )
+  useSettingDialog(ref, 'dns-viewer', open, () => ({
+    open: () => {
+      setOpen(true)
+      void initDnsConfig()
+    },
+    close: () => setOpen(false),
+  }))
 
-  // 生成DNS配置对象
-  // 处理保存操作
   const onSave = useLockFn(async () => {
     try {
-      let config: Record<string, any>
+      const config = visualization
+        ? buildVisualConfig()
+        : parseConfig(yamlContent)
 
-      if (visualization) {
-        // 使用表单值生成配置
-        config = {}
+      await mutate(() => saveDnsConfig(config), {
+        id: 'save-dns-config',
+        errorNotice: false,
+      })
 
-        const dnsConfig = generateDnsConfig()
-        if (Object.keys(dnsConfig).length > 0) {
-          config.dns = dnsConfig
-        }
-
-        const hosts = parseHosts(values.hosts)
-        if (Object.keys(hosts).length > 0) {
-          config.hosts = hosts
-        }
-      } else {
-        // 使用YAML编辑器的值
-        const parsedConfig = yaml.load(yamlContent)
-        if (typeof parsedConfig !== 'object' || parsedConfig === null) {
-          throw new Error(t('settings.modals.dns.errors.invalid'))
-        }
-        config = parsedConfig as Record<string, any>
-      }
-
-      // 保存配置
-      await invoke('save_dns_config', { dnsConfig: config })
-
-      // 验证配置
-      const validation = await invoke<ValidationOutcome>(
-        'validate_dns_config',
-        {},
-      )
+      const validation = await validateDnsConfig()
 
       if (validation.status !== 'valid') {
         const errorMsg =
@@ -547,7 +535,6 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             : 'Configuration validation skipped'
         let cleanErrorMsg = errorMsg
 
-        // 提取关键错误信息
         if (errorMsg.includes('level=error')) {
           const errorLines = errorMsg
             .split('\n')
@@ -575,51 +562,53 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
         return
       }
 
-      // 如果DNS开关当前是打开的，则需要应用新的DNS配置
-      if (clash?.dns?.enable) {
-        await invoke('apply_dns_config', { apply: true })
+      if (dnsEnabled) {
+        await mutate(() => applyDnsConfig(true), {
+          id: 'apply-dns-config',
+          errorNotice: false,
+        })
         mutateClash()
       }
 
       setOpen(false)
       showNotice.success('settings.modals.dns.messages.saved')
     } catch (err) {
-      showNotice.error(err)
+      showNotice.error('settings.modals.dns.messages.configError', err)
     }
   })
 
-  // YAML编辑器内容变更处理
-  const handleYamlChange = (value?: string) => {
+  const handleYamlChange = useCallback((value?: string) => {
     setYamlContent(value || '')
-  }
+  }, [])
 
-  // 处理表单值变化
+  const handleEditorMount = useCallback(
+    (editorInstance: MonacoEditorInstance) => {
+      editorRef.current = editorInstance
+      editorInstance.updateOptions({
+        minimap: {
+          enabled: document.documentElement.clientWidth >= 1500,
+        },
+      })
+    },
+    [],
+  )
+
   const handleChange = (field: string) => (event: any) => {
     const value =
       event.target.type === 'checkbox'
         ? event.target.checked
         : event.target.value
 
-    setValues((prev) => {
-      const newValues = {
-        ...prev,
-        [field]: value,
-      }
-
-      // 当可视化编辑模式下的值变化时，自动更新YAML
-      if (visualization) {
-        setTimeout(() => {
-          updateYamlFromValues()
-        }, 0)
-      }
-
-      return newValues
-    })
+    setValues((prev) => ({
+      ...prev,
+      [field]: value,
+    }))
   }
 
   return (
     <BaseDialog
       open={open}
+      loading={initializing}
       disableEnforceFocus={!visualization}
       title={
         <Box
@@ -632,6 +621,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
           {t('settings.modals.dns.dialog.title')}
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
             <Button
+              data-setting-target="dns-viewer-reset"
               variant="outlined"
               size="small"
               color="warning"
@@ -643,8 +633,16 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             <Button
               variant="contained"
               size="small"
+              data-setting-target="dns-mode"
               onClick={() => {
-                setVisualization((prev) => !prev)
+                if (visualization) {
+                  setYamlContent(
+                    yaml.dump(buildVisualConfig(), { forceQuotes: true }),
+                  )
+                } else if (!updateValuesFromYaml(yamlContent)) {
+                  return
+                }
+                setVisualization(!visualization)
               }}
             >
               {visualization
@@ -667,7 +665,18 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
       onCancel={() => setOpen(false)}
       onOk={onSave}
     >
-      {/* Warning message */}
+      <span
+        data-settings-dialog="dns-viewer"
+        data-search-ready={!initializing}
+      />
+      {initializing && (
+        <Typography role="status" data-settings-loading tabIndex={-1}>
+          {t('shared.statuses.loading')}
+        </Typography>
+      )}
+      <Alert severity="info" sx={{ mb: 2 }}>
+        {webDns ? webDnsScope : t('settings.modals.dns.dialog.profileScope')}
+      </Alert>
       <Typography
         variant="body2"
         color="warning.main"
@@ -685,7 +694,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             {t('settings.modals.dns.sections.general')}
           </Typography>
 
-          <Item>
+          <Item data-setting-target="settings.modals.dns.fields.enable">
             <ListItemText primary={t('settings.modals.dns.fields.enable')} />
             <Switch
               edge="end"
@@ -694,7 +703,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item>
+          <Item data-setting-target="settings.modals.dns.fields.listen">
             <ListItemText primary={t('settings.modals.dns.fields.listen')} />
             <TextField
               size="small"
@@ -707,7 +716,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item>
+          <Item data-setting-target="settings.modals.dns.fields.enhancedMode">
             <ListItemText
               primary={t('settings.modals.dns.fields.enhancedMode')}
             />
@@ -722,7 +731,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             </FormControl>
           </Item>
 
-          <Item>
+          <Item data-setting-target="settings.modals.dns.fields.fakeIpRange">
             <ListItemText
               primary={t('settings.modals.dns.fields.fakeIpRange')}
             />
@@ -737,7 +746,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item>
+          <Item data-setting-target="settings.modals.dns.fields.fakeIpRange6">
             <ListItemText
               primary={t('settings.modals.dns.fields.fakeIpRange6')}
             />
@@ -752,7 +761,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item>
+          <Item data-setting-target="settings.modals.dns.fields.fakeIpFilterMode">
             <ListItemText
               primary={t('settings.modals.dns.fields.fakeIpFilterMode')}
             />
@@ -767,7 +776,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             </FormControl>
           </Item>
 
-          <Item>
+          <Item data-setting-target="settings.modals.dns.fields.ipv6.label">
             <ListItemText
               primary={t('settings.modals.dns.fields.ipv6.label')}
               secondary={t('settings.modals.dns.fields.ipv6.description')}
@@ -779,7 +788,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item>
+          <Item data-setting-target="settings.modals.dns.fields.preferH3.label">
             <ListItemText
               primary={t('settings.modals.dns.fields.preferH3.label')}
               secondary={t('settings.modals.dns.fields.preferH3.description')}
@@ -791,7 +800,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item>
+          <Item data-setting-target="settings.modals.dns.fields.respectRules.label">
             <ListItemText
               primary={t('settings.modals.dns.fields.respectRules.label')}
               secondary={t(
@@ -805,7 +814,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item>
+          <Item data-setting-target="settings.modals.dns.fields.useHosts.label">
             <ListItemText
               primary={t('settings.modals.dns.fields.useHosts.label')}
               secondary={t('settings.modals.dns.fields.useHosts.description')}
@@ -817,7 +826,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item>
+          <Item data-setting-target="settings.modals.dns.fields.useSystemHosts.label">
             <ListItemText
               primary={t('settings.modals.dns.fields.useSystemHosts.label')}
               secondary={t(
@@ -831,7 +840,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item>
+          <Item data-setting-target="settings.modals.dns.fields.directPolicy.label">
             <ListItemText
               primary={t('settings.modals.dns.fields.directPolicy.label')}
               secondary={t(
@@ -845,7 +854,10 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item sx={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+          <Item
+            data-setting-target="settings.modals.dns.fields.defaultNameserver.label"
+            sx={{ flexDirection: 'column', alignItems: 'flex-start' }}
+          >
             <ListItemText
               primary={t('settings.modals.dns.fields.defaultNameserver.label')}
               secondary={t(
@@ -865,7 +877,10 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item sx={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+          <Item
+            data-setting-target="settings.modals.dns.fields.nameserver.label"
+            sx={{ flexDirection: 'column', alignItems: 'flex-start' }}
+          >
             <ListItemText
               primary={t('settings.modals.dns.fields.nameserver.label')}
               secondary={t('settings.modals.dns.fields.nameserver.description')}
@@ -883,7 +898,10 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item sx={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+          <Item
+            data-setting-target="settings.modals.dns.fields.fallback.label"
+            sx={{ flexDirection: 'column', alignItems: 'flex-start' }}
+          >
             <ListItemText
               primary={t('settings.modals.dns.fields.fallback.label')}
               secondary={t('settings.modals.dns.fields.fallback.description')}
@@ -901,7 +919,10 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item sx={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+          <Item
+            data-setting-target="settings.modals.dns.fields.proxy.label"
+            sx={{ flexDirection: 'column', alignItems: 'flex-start' }}
+          >
             <ListItemText
               primary={t('settings.modals.dns.fields.proxy.label')}
               secondary={t('settings.modals.dns.fields.proxy.description')}
@@ -919,7 +940,10 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item sx={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+          <Item
+            data-setting-target="settings.modals.dns.fields.directNameserver.label"
+            sx={{ flexDirection: 'column', alignItems: 'flex-start' }}
+          >
             <ListItemText
               primary={t('settings.modals.dns.fields.directNameserver.label')}
               secondary={t(
@@ -939,7 +963,10 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item sx={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+          <Item
+            data-setting-target="settings.modals.dns.fields.fakeIpFilter.label"
+            sx={{ flexDirection: 'column', alignItems: 'flex-start' }}
+          >
             <ListItemText
               primary={t('settings.modals.dns.fields.fakeIpFilter.label')}
               secondary={t(
@@ -959,7 +986,10 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item sx={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+          <Item
+            data-setting-target="settings.modals.dns.fields.nameserverPolicy.label"
+            sx={{ flexDirection: 'column', alignItems: 'flex-start' }}
+          >
             <ListItemText
               primary={t('settings.modals.dns.fields.nameserverPolicy.label')}
               secondary={t(
@@ -986,7 +1016,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             {t('settings.modals.dns.sections.fallbackFilter')}
           </Typography>
 
-          <Item>
+          <Item data-setting-target="settings.modals.dns.fields.geoipFiltering.label">
             <ListItemText
               primary={t('settings.modals.dns.fields.geoipFiltering.label')}
               secondary={t(
@@ -1000,7 +1030,7 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item>
+          <Item data-setting-target="settings.modals.dns.fields.geoipCode">
             <ListItemText primary={t('settings.modals.dns.fields.geoipCode')} />
             <TextField
               size="small"
@@ -1013,7 +1043,10 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item sx={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+          <Item
+            data-setting-target="settings.modals.dns.fields.fallbackIpCidr.label"
+            sx={{ flexDirection: 'column', alignItems: 'flex-start' }}
+          >
             <ListItemText
               primary={t('settings.modals.dns.fields.fallbackIpCidr.label')}
               secondary={t(
@@ -1033,7 +1066,10 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          <Item sx={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+          <Item
+            data-setting-target="settings.modals.dns.fields.fallbackDomain.label"
+            sx={{ flexDirection: 'column', alignItems: 'flex-start' }}
+          >
             <ListItemText
               primary={t('settings.modals.dns.fields.fallbackDomain.label')}
               secondary={t(
@@ -1053,7 +1089,6 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             />
           </Item>
 
-          {/* Hosts 配置部分 */}
           <Typography
             variant="subtitle1"
             sx={{ mt: 3, mb: 0, fontWeight: 'bold' }}
@@ -1061,7 +1096,10 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
             {t('settings.modals.dns.sections.hosts')}
           </Typography>
 
-          <Item sx={{ flexDirection: 'column', alignItems: 'flex-start' }}>
+          <Item
+            data-setting-target="settings.modals.dns.fields.hosts.label"
+            sx={{ flexDirection: 'column', alignItems: 'flex-start' }}
+          >
             <ListItemText
               primary={t('settings.modals.dns.fields.hosts.label')}
               secondary={t('settings.modals.dns.fields.hosts.description')}
@@ -1086,29 +1124,8 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
           value={yamlContent}
           theme={themeMode === 'light' ? 'light' : 'vs-dark'}
           className="flex-grow"
-          onMount={(editorInstance) => {
-            editorRef.current = editorInstance
-          }}
-          options={{
-            tabSize: 2,
-            minimap: {
-              enabled: document.documentElement.clientWidth >= 1500,
-            },
-            mouseWheelZoom: true,
-            quickSuggestions: {
-              strings: true,
-              comments: true,
-              other: true,
-            },
-            padding: {
-              top: 33,
-            },
-            fontFamily: `Fira Code, JetBrains Mono, Roboto Mono, "Source Code Pro", Consolas, Menlo, Monaco, monospace, "Courier New", "Apple Color Emoji"${
-              getSystem() === 'windows' ? ', twemoji mozilla' : ''
-            }`,
-            fontLigatures: false,
-            smoothScrolling: true,
-          }}
+          onMount={handleEditorMount}
+          options={MONACO_OPTIONS}
           onChange={handleYamlChange}
         />
       )}

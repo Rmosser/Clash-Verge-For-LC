@@ -94,6 +94,10 @@ require_cmd python3
 require_cmd lzc-cli
 require_cmd npm
 require_cmd crane
+require_cmd docker
+
+NODE_IMAGE="$(sed -n 's/^FROM //p' "$APP_DIR/fetchproxy-image/Dockerfile")"
+bash "$ROOT/scripts/lib/ensure_dashboard_base.sh" "$NODE_IMAGE"
 
 PNPM_CMD=(npm exec --yes --package=pnpm@11.3.0 -- pnpm)
 
@@ -153,7 +157,6 @@ fi
 # gzip/digest. Replace it with verified registry-original OCI blobs.
 OCI_TMP="$(mktemp -d)"
 trap 'rm -rf -- "$OCI_TMP"' EXIT
-NODE_IMAGE="$(sed -n 's/^FROM //p' "$APP_DIR/fetchproxy-image/Dockerfile")"
 crane pull "$NODE_IMAGE" "$OCI_TMP/node.oci.tar" --platform linux/amd64 --format=oci
 python3 "$ROOT/scripts/repair_dashboard_image.py" "$LPK_PATH" "$OCI_TMP/node.oci.tar"
 lzc-cli lpk lint "$LPK_PATH"

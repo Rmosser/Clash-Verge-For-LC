@@ -1,10 +1,7 @@
-import { useCallback, useEffect, useReducer } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
+import { useLocalStorage } from '@/hooks/use-local-storage'
 import { useProfiles } from '@/hooks/use-profiles'
-import {
-  profileTestUrls,
-  commitProfileTestUrl,
-} from '@/services/proxy-test-url'
 
 import { ProxySortType } from './use-filter-sort'
 
@@ -20,9 +17,13 @@ export interface HeadState {
   testUrl: string
 }
 
-type HeadStateStorage = Record<string, Record<string, HeadState>>
+type ProfileHeadState = Record<string, HeadState>
+type HeadStateStorage = Record<string, ProfileHeadState>
 
 const HEAD_STATE_KEY = 'proxy-head-state'
+const EMPTY_STORAGE: HeadStateStorage = {}
+const EMPTY_PROFILE: ProfileHeadState = {}
+
 export const DEFAULT_STATE: HeadState = {
   open: false,
   showType: true,
@@ -35,115 +36,65 @@ export const DEFAULT_STATE: HeadState = {
   testUrl: '',
 }
 
-type HeadStateAction =
-  | { type: 'reset'; profile: string }
-  | { type: 'replace'; profile: string; payload: Record<string, HeadState> }
-  | { type: 'update'; groupName: string; patch: Partial<HeadState> }
-  | { type: 'urls'; urls: Record<string, string> }
-
-interface LoadedHeadState {
-  profile: string | null
-  heads: Record<string, HeadState>
+const parseStorage = (raw: string): HeadStateStorage => {
+  const value = JSON.parse(raw) as HeadStateStorage | null
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value
+    : EMPTY_STORAGE
 }
 
-function headStateReducer(
-  state: LoadedHeadState,
-  action: HeadStateAction,
-): LoadedHeadState {
-  switch (action.type) {
-    case 'reset':
-      return { profile: action.profile, heads: {} }
-    case 'replace':
-      return { profile: action.profile, heads: action.payload }
-    case 'urls': {
-      let heads = state.heads
-      for (const [name, testUrl] of Object.entries(action.urls)) {
-        if (heads[name]?.testUrl === testUrl) continue
-        heads = {
-          ...heads,
-          [name]: { ...DEFAULT_STATE, ...heads[name], testUrl },
-        }
-      }
-      return heads === state.heads ? state : { ...state, heads }
-    }
-    case 'update': {
-      const prev = state.heads[action.groupName] || DEFAULT_STATE
-      return {
-        ...state,
-        heads: {
-          ...state.heads,
-          [action.groupName]: { ...prev, ...action.patch },
-        },
-      }
-    }
-    default:
-      return state
-  }
+const getProfileState = (storage: HeadStateStorage, profile: string) => {
+  const state = storage[profile]
+  return state && typeof state === 'object' && !Array.isArray(state)
+    ? state
+    : EMPTY_PROFILE
 }
 
 export function useHeadStateNew() {
-  const { profiles, current: profile } = useProfiles()
+  const { profiles } = useProfiles()
   const current = profiles?.current || ''
 
-  const [{ profile: loadedProfile, heads: state }, dispatch] = useReducer(
-    headStateReducer,
-    { profile: null, heads: {} },
+  const [storage, setStorage] = useLocalStorage(
+    HEAD_STATE_KEY,
+    EMPTY_STORAGE,
+    parseStorage,
   )
+  const saved = getProfileState(storage, current)
+  // The active profile owns its live state even if persistence fails.
+  const [state, setState] = useState(() => ({
+    profile: { id: current, initialGroups: saved },
+    groups: saved,
+  }))
+  const { profile, groups } = state
+  if (profile.id !== current) {
+    setState({ profile: { id: current, initialGroups: saved }, groups: saved })
+  }
 
   useEffect(() => {
-    const urls = profile ? profileTestUrls(profile) : {}
-    if (loadedProfile === current) {
-      dispatch({ type: 'urls', urls })
-      return
-    }
-    try {
-      const data = JSON.parse(
-        localStorage.getItem(HEAD_STATE_KEY) || '{}',
-      ) as HeadStateStorage
-
-      const value = data?.[current] || {}
-      for (const [name, testUrl] of Object.entries(urls)) {
-        value[name] = { ...DEFAULT_STATE, ...value[name], testUrl }
-      }
-
-      if (value && typeof value === 'object') {
-        dispatch({ type: 'replace', profile: current, payload: value })
-      } else {
-        dispatch({ type: 'reset', profile: current })
-      }
-    } catch {
-      dispatch({ type: 'reset', profile: current })
-    }
-  }, [current, loadedProfile, profile])
-
-  useEffect(() => {
-    if (loadedProfile !== current) return
+    if (groups === profile.initialGroups) return
     const timer = setTimeout(() => {
-      try {
-        const item = localStorage.getItem(HEAD_STATE_KEY)
-
-        let data = (item ? JSON.parse(item) : {}) as HeadStateStorage
-
-        if (!data || typeof data !== 'object') data = {}
-
-        data[current] = state
-
-        localStorage.setItem(HEAD_STATE_KEY, JSON.stringify(data))
-      } catch {}
+      setStorage((previous) => ({
+        ...previous,
+        [profile.id]: groups,
+      }))
     })
 
     return () => clearTimeout(timer)
-  }, [state, current, loadedProfile])
+  }, [groups, profile, setStorage])
 
   const setHeadState = useCallback(
-    (groupName: string, obj: Partial<HeadState>) => {
-      dispatch({ type: 'update', groupName, patch: obj })
-      if (current && obj.testUrl !== undefined) {
-        void commitProfileTestUrl(current, groupName, obj.testUrl)
-      }
+    (groupName: string, patch: Partial<HeadState>) => {
+      setState((previous) => {
+        if (previous.profile !== profile) return previous
+        const group = previous.groups[groupName] ?? DEFAULT_STATE
+        return {
+          profile,
+          groups: { ...previous.groups, [groupName]: { ...group, ...patch } },
+        }
+      })
     },
-    [current],
+    [profile],
   )
 
-  return [state, setHeadState] as const
+  return [groups, setHeadState] as const
 }

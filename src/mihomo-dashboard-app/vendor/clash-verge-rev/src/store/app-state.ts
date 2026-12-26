@@ -66,10 +66,41 @@ const withLoading = (
       next.delete(uid)
     }
   }
+  if (next.size === state.profileUpdates.loading.size) return state
   return {
     ...state,
     profileUpdates: { ...state.profileUpdates, loading: next },
   }
+}
+
+const sameRunState = (left: RunState | null, right: RunState): boolean => {
+  if (left === null) return false
+  if (left === right) return true
+  for (const key of Object.keys(left) as (keyof RunState)[]) {
+    if (left[key] !== right[key]) return false
+  }
+  return true
+}
+
+const samePendingFailures = (
+  left: readonly PendingFailure[],
+  right: readonly PendingFailure[],
+): boolean => {
+  if (left === right) return true
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i++) {
+    const a = left[i]
+    const b = right[i]
+    if (
+      a.code !== b.code ||
+      a.detail !== b.detail ||
+      a.operation !== b.operation ||
+      a.sequence !== b.sequence
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
 export function appStoreReducer(
@@ -78,9 +109,13 @@ export function appStoreReducer(
 ): AppStoreState {
   switch (action.type) {
     case 'runState/loaded':
-      return { ...state, runState: action.runState }
+      return sameRunState(state.runState, action.runState)
+        ? state
+        : { ...state, runState: action.runState }
     case 'pendingFailures/loaded':
-      return { ...state, pendingFailures: action.failures }
+      return samePendingFailures(state.pendingFailures, action.failures)
+        ? state
+        : { ...state, pendingFailures: action.failures }
     case 'sidecarFailure/loaded':
       if (
         state.sidecarFailure &&

@@ -1,4 +1,5 @@
 import { normalizeDnsValidationOutcome } from "../dns-config";
+import { leaveDefaultGlobalExit, switchWebProxy } from "../proxy-selection";
 import {
   basename,
   createWebCommandResult,
@@ -80,6 +81,19 @@ export const invoke = async <T>(
   ) {
     window.location.reload();
     return undefined as T;
+  }
+  if (cmd === "get_embedded_server_port") return 0 as T;
+  if (cmd === "switch_proxy_node") {
+    if (
+      typeof args?.groupName !== "string" ||
+      typeof args.proxyName !== "string" ||
+      typeof args.unfix !== "boolean"
+    ) {
+      throw new Error("Invalid proxy selection");
+    }
+    await switchWebProxy(args.groupName, args.proxyName, args.unfix);
+    dispatchAppEvent("verge://refresh-proxy-config", null);
+    return null as T;
   }
   if (isLzcWebRuntime()) {
     if (cmd === "entry_lightweight_mode") {
@@ -246,6 +260,15 @@ export const invoke = async <T>(
     dispatchAppEvent("verge://refresh-proxy-config", null);
   }
 
+  if (cmd === "patch_clash_mode") {
+    if (args?.payload === "global") {
+      await leaveDefaultGlobalExit().catch(() =>
+        console.warn("Could not verify the default global exit"),
+      );
+    }
+    dispatchAppEvent("verge://refresh-clash-config", null);
+    dispatchAppEvent("verge://refresh-proxy-config", null);
+  }
   if (cmd === "patch_clash_config") {
     if (typeof resultRecord?.secret === "string") {
       const mutableWindow = window as unknown as {

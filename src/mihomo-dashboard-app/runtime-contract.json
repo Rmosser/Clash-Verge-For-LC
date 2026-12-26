@@ -1,11 +1,11 @@
 {
   "platform": "lazycat-web",
-  "appVersion": "2.5.8-webport.0",
-  "buildId": "20261024.a3c0e9e.v2.5.8-webport",
-  "gitCommit": "a3c0e9ead0ce95d90f685f6f3069dce1b71e8ddf",
+  "appVersion": "2.6.0-webport.0",
+  "buildId": "20261226.77abe30.v2.6.0-webport",
+  "gitCommit": "77abe30463918af2c3ad0224434f6f40185124f8",
   "apiSchemaVersion": "2026.08-lzc-v2",
   "uiSchemaVersion": "2026.08-lzc-v2",
-  "packageFingerprint": "cloud.lazycat.app.clash-verge-for-lc/2.5.8-webport.0",
+  "packageFingerprint": "cloud.lazycat.app.clash-verge-for-lc/2.6.0-webport.0",
   "capabilities": {
     "externalOpen": {
       "mode": "enabled",

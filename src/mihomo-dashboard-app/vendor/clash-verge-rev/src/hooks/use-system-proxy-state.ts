@@ -1,66 +1,71 @@
+import { getWebActionPolicy } from '@root/browser/runtime'
+import { resolveSystemProxyLockState } from './system-proxy-lock'
 import { useRef } from 'react'
 import { closeAllConnections } from 'tauri-plugin-mihomo-api'
 
-import { getWebActionPolicy } from '@root/browser/runtime'
+import { useDisplayedMixedPort } from '@/hooks/use-displayed-mixed-port'
 import { useVerge } from '@/hooks/use-verge'
-import { useClashConfigData, useSystemData } from '@/providers/app-data-context'
-import { getAutotemProxy } from '@/services/cmds'
-import { revalidateQueries, useQuery } from '@/services/query-client'
-import { resolveSystemProxyLockState } from './system-proxy-lock'
+import { useSystemData } from '@/providers/app-data-context'
+import {
+  getAutoProxy,
+  getEmbeddedServerPort,
+  patchVergeConfig,
+} from '@/services/cmds'
+import { mutate } from '@/services/mutate'
+import {
+  removeCacheData,
+  revalidateQueries,
+  useQuery,
+} from '@/services/query-client'
 
-// 系统代理状态检测统一逻辑
 export const useSystemProxyState = () => {
-  const { verge, mutateVerge, patchVerge } = useVerge()
+  const { verge, mutateVerge } = useVerge()
   const { sysproxy } = useSystemData()
-  const { clashConfig } = useClashConfigData()
+  const displayedMixedPort = useDisplayedMixedPort()
   const { data: autoproxy } = useQuery({
-    queryKey: ['getAutotemProxy'],
-    queryFn: getAutotemProxy,
+    queryKey: ['getAutoProxy'],
+    queryFn: getAutoProxy,
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
   })
+  const { data: pacPort } = useQuery({
+    queryKey: ['getEmbeddedServerPort'],
+    queryFn: getEmbeddedServerPort,
+  })
 
-  const {
-    enable_system_proxy,
-    proxy_auto_config,
-    proxy_host,
-    verge_mixed_port,
-  } = verge ?? {}
+  const { proxy_auto_config, proxy_host } = verge ?? {}
 
-  const { systemProxyDisabled, systemProxyDisabledReason } =
-    resolveSystemProxyLockState({
-      policy: getWebActionPolicy('systemProxy'),
-      tunEnabled: false,
-      tunReason: '',
-    })
-
-  // OS 实际状态：enable + 地址匹配本应用
-  const indicator = systemProxyDisabled
-    ? false
-    : (() => {
+  const lock = resolveSystemProxyLockState({
+    policy: getWebActionPolicy('systemProxy'),
+    tunEnabled: false,
+    tunReason: '',
+  })
+  const indicator = !lock.systemProxyDisabled && (() => {
     const host = proxy_host || '127.0.0.1'
     if (proxy_auto_config) {
       if (!autoproxy?.enable) return false
-      const pacPort = import.meta.env.DEV ? 11233 : 33331
+      if (!pacPort) return false
       return autoproxy.url === `http://${host}:${pacPort}/commands/pac`
     } else {
       if (!sysproxy?.enable) return false
-      const port = verge_mixed_port || clashConfig?.mixedPort || 7897
-      return sysproxy.server === `${host}:${port}`
+      return sysproxy.server === `${host}:${displayedMixedPort}`
     }
-      })()
+  })()
 
-  // "最后一次生效"模式：快速连续点击时，只执行最终状态
+  // Coalesce rapid clicks so only the latest requested state is applied.
   const pendingRef = useRef<boolean | null>(null)
   const busyRef = useRef(false)
+  // The drain loop outlives the render it started in; reading the config
+  // through a ref keeps mid-loop revalidations visible to later iterations.
+  const vergeRef = useRef(verge)
+  vergeRef.current = verge
 
   const toggleSystemProxy = async (enabled: boolean) => {
-    if (systemProxyDisabled) {
-      throw new Error(systemProxyDisabledReason)
-    }
-    mutateVerge(
-      (prev) => (prev ? { ...prev, enable_system_proxy: enabled } : prev),
-      false,
+    if (lock.systemProxyDisabled) throw new Error(lock.systemProxyDisabledReason)
+    // Roll failed optimistic writes back to the latest confirmed state.
+    let confirmed = vergeRef.current?.enable_system_proxy ?? false
+    mutateVerge((prev) =>
+      prev ? { ...prev, enable_system_proxy: enabled } : prev,
     )
     pendingRef.current = enabled
 
@@ -71,26 +76,62 @@ export const useSystemProxyState = () => {
       while (pendingRef.current !== null) {
         const target = pendingRef.current
         pendingRef.current = null
-        await patchVerge({ enable_system_proxy: target })
-        if (!target && verge?.auto_close_connection) {
-          await closeAllConnections().catch(() => {})
+        await mutate(() => patchVergeConfig({ enable_system_proxy: target }), {
+          id: 'toggle-system-proxy',
+          errorNotice: false,
+        })
+        confirmed = target
+        if (!target && vergeRef.current?.auto_close_connection) {
+          await mutate(() => closeAllConnections(), {
+            id: 'close-all-connections',
+            errorNotice: false,
+          }).catch(() => {})
         }
       }
+    } catch (error) {
+      mutateVerge((prev) =>
+        prev ? { ...prev, enable_system_proxy: confirmed } : prev,
+      )
+      // Queued requests were based on a state that never landed.
+      pendingRef.current = null
+      throw error
     } finally {
       busyRef.current = false
-      await revalidateQueries([['getSystemProxy'], ['getAutotemProxy']])
+      // Refreshing cached state is not part of the toggle's result: a failed read must not
+      // turn a write that landed into a reported failure.
+      try {
+        await revalidateQueries([['getVergeConfig']])
+      } catch (error) {
+        console.warn(
+          '[system-proxy] rereading the config after a toggle failed:',
+          error,
+        )
+      }
+      // Kept separate so an unreadable config cannot discard OS state that did read.
+      try {
+        await revalidateQueries([['getSystemProxy'], ['getAutoProxy']])
+      } catch (error) {
+        console.warn(
+          '[system-proxy] rereading the OS proxy after a toggle failed:',
+          error,
+        )
+        // The indicator reports observed OS state, so an unreadable one must read as inactive
+        // rather than stay live from a stale cache.
+        await Promise.all([
+          removeCacheData(['getSystemProxy']),
+          removeCacheData(['getAutoProxy']),
+        ])
+      }
     }
   }
 
   const invalidateProxyState = () =>
-    revalidateQueries([['getSystemProxy'], ['getAutotemProxy']])
+    revalidateQueries([['getSystemProxy'], ['getAutoProxy']])
 
   return {
+    ...lock,
     indicator,
-    configState: systemProxyDisabled ? false : (enable_system_proxy ?? false),
     toggleSystemProxy,
     invalidateProxyState,
-    systemProxyDisabled,
-    systemProxyDisabledReason,
   }
 }

@@ -9,6 +9,8 @@ LPK v2 的包名、版本和本地化元数据以
 构建需要本机 Docker、crane 和支持 tar 安全解包的 Python 3.12+；fetchproxy 的官方 Node 24 固定摘要镜像完整内嵌在 LPK 中，
 安装时不依赖 Docker Hub 或懒猫镜像标签。当前构建目标为两台盒子使用的 linux/amd64。
 
+构建前检查 Docker 本地镜像库能否按 Dockerfile 指定的摘要读取 linux/amd64 基础镜像。缺失或架构不符时，脚本先拉取该固定摘要并再次检查，以免只有 BuildKit 缓存时懒猫 CLI 导出失败。最终 LPK 仍须校验原始 OCI 层。
+
 ## 只出包
 
 ```bash

@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  getRuleProviders,
   healthcheckNodeInProvider,
+  selectNodeForGroup,
+  unfixedProxy,
   MihomoWebSocket,
   normalizeTraffic,
   upgradeCore,
@@ -108,15 +111,19 @@ describe("WebPort Mihomo shim", () => {
   it("supports listener unsubscribe and cleanup for multiple sockets", async () => {
     const traffic = await MihomoWebSocket.connect_traffic();
     const memory = await MihomoWebSocket.connect_memory();
-    const received: string[] = [];
+    const received: number[] = [];
     const unsubscribe = traffic.addListener((message) =>
-      received.push(message.data),
+      received.push(message.up),
     );
 
-    FakeWebSocket.instances[0]?.emit("message", { data: "first" });
+    FakeWebSocket.instances[0]?.emit("message", {
+      data: JSON.stringify({ up: 17 }),
+    });
     unsubscribe();
-    FakeWebSocket.instances[0]?.emit("message", { data: "ignored" });
-    expect(received).toEqual(["first"]);
+    FakeWebSocket.instances[0]?.emit("message", {
+      data: JSON.stringify({ up: 19 }),
+    });
+    expect(received).toEqual([17]);
 
     MihomoWebSocket.cleanupAll();
     expect(FakeWebSocket.instances).toHaveLength(2);
@@ -126,6 +133,65 @@ describe("WebPort Mihomo shim", () => {
       ),
     ).toBe(true);
     await memory.close();
+  });
+
+  it("decodes log and memory objects once, skips malformed frames, and reports unexpected disconnects only once", async () => {
+    const log = await MihomoWebSocket.connect_logs("INFO");
+    const memory = await MihomoWebSocket.connect_memory();
+    const logs = vi.fn();
+    const usage = vi.fn();
+    const errors = vi.fn();
+    log.addListener(logs);
+    memory.addListener(usage);
+    log.addErrorListener(errors);
+    memory.addErrorListener(errors);
+    for (const data of ["broken", "null", "[]", "{}", '{"payload":1}']) {
+      for (const socket of FakeWebSocket.instances)
+        socket.emit("message", { data });
+    }
+    const [first, second] = FakeWebSocket.instances;
+    first.emit("message", { data: '{"type":"info","payload":"ready"}' });
+    second.emit("message", { data: '{"inuse":123,"oslimit":999}' });
+    first.emit("error");
+    first.emit("close");
+    await memory.close();
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(logs.mock.calls).toEqual([[{ type: "info", payload: "ready" }]]);
+    expect(usage.mock.calls).toEqual([[{ inuse: 123, oslimit: 999 }]]);
+  });
+
+  it("maps null connection lists to empty snapshots and counts", async () => {
+    const full = await MihomoWebSocket.connect_connections();
+    const count = await MihomoWebSocket.connect_connections_count();
+    const snapshots = vi.fn();
+    const counts = vi.fn();
+    full.addListener(snapshots);
+    count.addListener(counts);
+    for (const socket of FakeWebSocket.instances) {
+      socket.emit("message", {
+        data: '{"connections":null,"uploadTotal":2,"downloadTotal":3}',
+      });
+    }
+    expect(snapshots).toHaveBeenCalledWith({
+      connections: [],
+      uploadTotal: 2,
+      downloadTotal: 3,
+    });
+    expect(counts).toHaveBeenCalledWith({ count: 0 });
+  });
+
+  it("keeps the controller provider envelope and rejects failed selector writes", async () => {
+    const data = { providers: { demo: { name: "demo", ruleCount: 3 } } };
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(Response.json(data))
+        .mockResolvedValue(new Response(null, { status: 409 })),
+    );
+    await expect(getRuleProviders()).resolves.toEqual(data);
+    await expect(selectNodeForGroup("test", "node")).rejects.toThrow(/409/);
+    await expect(unfixedProxy("test")).rejects.toThrow(/409/);
   });
 
   it("routes provider delay and upgrade commands through the mock Verge API", async () => {

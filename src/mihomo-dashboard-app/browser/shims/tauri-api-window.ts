@@ -15,6 +15,8 @@ class BrowserWindowHandle {
     window.close();
   }
 
+  async setBackgroundColor(_color: string) {}
+
   async minimize() {}
   async isMinimized() {
     return document.hidden;

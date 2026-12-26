@@ -1,7 +1,6 @@
 import './assets/styles/index.scss'
 
 import { ResizeObserver } from '@juggle/resize-observer'
-import { ComposeContextProvider } from 'foxact/compose-context-provider'
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { RouterProvider } from 'react-router'
@@ -100,28 +99,26 @@ const initializeApp = (
   initialThemeMode: 'light' | 'dark',
   runtimeAssessment: RuntimeContractAssessment | null,
 ) => {
-  const contexts = [
-    <ThemeModeProvider key="theme" initialState={initialThemeMode} />,
-    <AppStoreProvider key="app-store" />,
-    <UpdateStateProvider key="update" />,
-  ]
-
   const root = createRoot(container)
   root.render(
     <React.StrictMode>
-      <ComposeContextProvider contexts={contexts}>
-        <BaseErrorBoundary>
-          <RuntimeContractGate assessment={runtimeAssessment}>
-            <SWRConfig value={swrConfig}>
-              <WindowProvider>
-                <AppDataProvider>
-                  <RouterProvider router={router} />
-                </AppDataProvider>
-              </WindowProvider>
-            </SWRConfig>
-          </RuntimeContractGate>
-        </BaseErrorBoundary>
-      </ComposeContextProvider>
+      <ThemeModeProvider initialState={initialThemeMode}>
+        <AppStoreProvider>
+          <UpdateStateProvider>
+            <BaseErrorBoundary>
+              <RuntimeContractGate assessment={runtimeAssessment}>
+                <SWRConfig value={swrConfig}>
+                <WindowProvider>
+                  <AppDataProvider>
+                    <RouterProvider router={router} />
+                  </AppDataProvider>
+                </WindowProvider>
+                </SWRConfig>
+              </RuntimeContractGate>
+            </BaseErrorBoundary>
+          </UpdateStateProvider>
+        </AppStoreProvider>
+      </ThemeModeProvider>
     </React.StrictMode>,
   )
 }

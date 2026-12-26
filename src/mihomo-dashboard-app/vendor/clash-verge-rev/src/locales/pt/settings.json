@@ -411,6 +411,7 @@
         "appLogMaxSize": "Tamanho Máximo do Log do Aplicativo",
         "appLogMaxCount": "Quantidade Máxima de Logs do Aplicativo",
         "autoCloseConnections": "Fechar Conexões Automaticamente",
+        "autoSwitchSelectorGroup": "Alternar Grupo Select Automaticamente",
         "autoCheckUpdate": "Verificar Atualizações Automaticamente",
         "enableBuiltinEnhanced": "Ativar Aprimoramento Integrado",
         "proxyLayoutColumns": "Colunas do Layout de Proxy",
@@ -422,6 +423,7 @@
       },
       "tooltips": {
         "autoCloseConnections": "Encerra as conexões estabelecidas quando a seleção do grupo de proxy ou o modo de proxy muda",
+        "autoSwitchSelectorGroup": "No modo de regras, ao escolher um nó em um grupo que o tráfego das regras não alcança, o primeiro grupo select que o contém também muda para esse grupo",
         "enableBuiltinEnhanced": "Tratamento de compatibilidade para o arquivo de configuração",
         "autoDelayDetection": "Testa periodicamente a latência do nó atual em segundo plano",
         "defaultLatencyTest": "Usado apenas para testes de requisição do cliente HTTP e não afeta o arquivo de configuração"
@@ -443,7 +445,6 @@
         "update": "Atualizar"
       },
       "messages": {
-        "breakChangeError": "Esta versão é uma atualização importante e não oferece suporte a atualizações dentro do aplicativo. Desinstale-a e baixe e instale a nova versão manualmente",
         "available": "Uma nova versão está disponível"
       },
       "alerts": {
@@ -495,11 +496,13 @@
         "strictRoute": "Rota Estrita",
         "autoDetectInterface": "Detectar Interface Automaticamente",
         "dnsHijack": "Sequestro de DNS",
+        "dnsMode": "Modo DNS",
         "mtu": "Unidade Máxima de Transmissão",
         "autoRedirect": "Redirecionamento Automático"
       },
       "tooltips": {
         "dnsHijack": "Use , para separar vários servidores DNS",
+        "dnsMode": "Auto mantém o comportamento antigo; hijack requer Rota Estrita no Windows ou Redirecionamento Automático no Linux",
         "autoRedirect": "Configura automaticamente os redirecionamentos TCP do nftables/iptables"
       },
       "messages": {
@@ -712,5 +715,12 @@
       "installing": "Instalando o Serviço...",
       "uninstalling": "Desinstalando o Serviço..."
     }
+  },
+  "search": {
+    "placeholder": "Pesquisar configurações",
+    "clear": "Limpar pesquisa",
+    "back": "Voltar aos resultados",
+    "results": "Resultados da pesquisa",
+    "empty": "Nenhuma configuração encontrada"
   }
 }
