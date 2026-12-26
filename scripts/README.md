@@ -31,7 +31,7 @@ API 配对部署先验证宿主机的 core updater 可导入，并验证回滚�
 bootstrap 会把采样内容（含 core updater）发布为完整 generation，并在启动时通过 pending transaction
 做可恢复 reconcile；正常 live 配置可先被重启验收，不会无条件被旧 snapshot 覆盖。
 
-Mihomo core 更新默认固定为 `v1.19.33`。升级时使用
+Mihomo core 更新默认固定为 `v1.19.36`。升级时使用
 `deploy_microserver.sh --upgrade-core --only-core --core-version <tag>`；
 它会校验 GitHub release asset digest、候选二进制版本/架构、现有配置，
 并把备份和非敏感 release receipt 保存在远端 `/var/lib/mihomo/rollback/`。

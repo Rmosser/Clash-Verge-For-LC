@@ -297,7 +297,7 @@ write_fixture() {
   printf '%s\n' 0 >"$state/api_restart_calls"
   printf '%s\n' 0 >"$state/ss_attempts"
   : >"$state/systemctl.log"
-  printf '%s\n' 'DEFAULT_STABLE_TAG = "v1.19.33"' 'def upgrade_core(): pass' >"$case_root/remote/mihomo_core_updater.py"
+  printf '%s\n' 'DEFAULT_STABLE_TAG = "v1.19.36"' 'def upgrade_core(): pass' >"$case_root/remote/mihomo_core_updater.py"
   printf '%s\n' baseline >"$case_root/remote/mihomo-verge-api.py"
   printf '%s\n' baseline-unit >"$case_root/remote/mihomo-verge-api.service"
   printf '%s\n' baseline-contract >"$case_root/remote/runtime-contract.json"
