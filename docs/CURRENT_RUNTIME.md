@@ -27,7 +27,7 @@
 
 ### Web 控制台与宿主机分工
 
-- 连接页支持 TCP、UDP 筛选，从详情可按域名、进程路径或名称、源和目标网段添加规则。日志、连接和规则页的筛选在浏览器中保留。
+- 连接页支持 TCP、UDP 筛选，从详情可按域名、进程路径或名称、源和目标网段添加规则。切换页面时会保留协议筛选和日志、连接、规则的搜索条件，整页刷新后重置。
 - 每个订阅的 `option.rules` 指向虚拟标识 `lzc-rules:<uid>`。`read_profile_file` 返回扩展的 JSON 快照，`save_profile_rules` 在写锁内比对 `expected`，从连接详情提交时还校验 `requireActive`。扩展保存在订阅元数据中，刷新不覆盖原有编辑。仅在生成运行配置时合并 `prepend`、`delete` 和 `append`，应用失败恢复旧配置和元数据。只支持显式的单行规则列表和 flow 列表，复杂 YAML 应先展开。
 - 规则模式下选择子组节点时，如果没有规则通过当前选择链到达该组，可以让配置顺序中的首个父选择组自动跟随。可在杂项设置中关闭。进入全局模式时只替换未经手选的默认 `DIRECT` 或 `REJECT`，保留活动订阅中已记录的手动选择。
 - 远程订阅下载默认上限为 4 MiB。Verge API 的 `MIHOMO_VERGE_PROFILE_MAX_BYTES` 对原始响应及 gzip 解压结果都生效。同源 fetchproxy 的 `MAX_BYTES` 默认值也为 4 MiB。
