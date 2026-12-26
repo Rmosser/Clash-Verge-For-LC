@@ -9,6 +9,7 @@
 | `bash scripts/test.sh` | API、核心更新器、宿主机部署和恢复等本地测试 |
 | `python3 -B scripts/test_live_mirror_restore.py` | 重启恢复：Verge API 写出的 live 镜像被 bootstrap 校验接受、generation 不符或篡改时拒绝、节点选择恢复 |
 | `python3 -B scripts/test_pinned_proxy_contract.py` | 固定节点入口：unit 端口与 bridge、API 端口校验、部署回滚清单、旧 generation 兼容 |
+| `bash scripts/test_dashboard_base.sh` | 用模拟 Docker 验证 LPK 基础镜像缺失、缓存命中、架构错误和摘要约束 |
 | `bash scripts/test_deploy_settings.sh` | host-native TUN/DNS 默认值、显式 opt-in 与非法值 fail-closed |
 | `bash scripts/lint.sh` | shell 语法和 Python 编译检查 |
 | `python3 -I -B scripts/check_docs.py --all` | 文档入口、必需路径和本地链接 |
