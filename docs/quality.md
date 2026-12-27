@@ -23,7 +23,7 @@ TZ=Asia/Shanghai npm exec --yes --package=pnpm@11.3.0 -- pnpm --dir src/mihomo-d
 NODE_OPTIONS=--max-old-space-size=3072 TZ=Asia/Shanghai npm exec --yes --package=pnpm@11.3.0 -- pnpm --dir src/mihomo-dashboard-app build
 ```
 
-`build` 已经包含一次 TypeScript 检查；单独运行 `typecheck` 是为了让 CI 和本地失败信息更快定位。
+`build` 先执行 `tsc --noEmit`，成功后才执行 `vite build`。本地可单独运行 `typecheck` 快速定位问题。CI 只运行一次类型检查，由 `build` 负责。
 
 ## Smoke 与运行态回读
 
@@ -47,6 +47,16 @@ NODE_OPTIONS=--max-old-space-size=3072 TZ=Asia/Shanghai npm exec --yes --package
 缓存上游和公网回落均走开发机固定的 DMIT EB Fast IPv4 入口 `172.18.0.1:17896`。
 两条路径都保留 `--frozen-lockfile`、完整性检查和原有生命周期脚本行为；
 公网安装失败仍使 CI 失败。`CI_NPM_INSTALL` 日志记录路径和耗时，不把探测成功视作缓存命中。
-普通 CI 无须宿主机挂载或凭据，测试执行顺序保持不变。
+普通 CI 无须宿主机挂载或凭据。
+
+CI 依次执行 Dashboard 单测、lint 和构建。Vitest 最多并行处理两个测试文件。
+构建时设置 `DASHBOARD_CI_BUILD=1`，限制 Terser 使用两个 worker，同时设置
+`RAYON_NUM_THREADS=2` 和 `MALLOC_ARENA_MAX=2`，减少并行转换和分配器的内存压力。
+常规本地和发布构建保持原有设置。需要复现 CI 时，给上面的 `test:unit` 加上
+`--maxWorkers=2`，并仅在 `build` 命令前加上这三个环境变量。
+
+若容器可读取 cgroup v2 的 `memory.peak`，每阶段结束打印该步骤自容器启动以来
+的累计峰值（字节，含文件缓存）。这个值涵盖安装与此前阶段，不能相加。对比历史
+记录时使用平台按相同周期采样的步骤数据，避免把采样峰值与内核峰值混用。
 
 CI 镜像、插件 digest、内存约束和无 secret 边界以 workflow 为准；GitHub required check 和运行态 smoke 仍须分别实时核实。

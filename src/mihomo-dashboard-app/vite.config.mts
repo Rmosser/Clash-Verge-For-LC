@@ -58,6 +58,7 @@ export default defineConfig({
     cssCodeSplit: true,
     cssMinify: true,
     terserOptions: {
+      ...(process.env.DASHBOARD_CI_BUILD === "1" ? { maxWorkers: 2 } : {}),
       compress: {
         drop_console: false,
         drop_debugger: true,
