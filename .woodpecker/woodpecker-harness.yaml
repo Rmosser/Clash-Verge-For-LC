@@ -47,7 +47,17 @@ steps:
       - python3 -I -B scripts/check_docs.py --all
       - bash scripts/test.sh
       - bash scripts/ci_pnpm_install.sh
-      - TZ=Asia/Shanghai corepack pnpm@11.3.0 --dir src/mihomo-dashboard-app typecheck
-      - TZ=Asia/Shanghai corepack pnpm@11.3.0 --dir src/mihomo-dashboard-app test:unit
-      - TZ=Asia/Shanghai corepack pnpm@11.3.0 --dir src/mihomo-dashboard-app lint
-      - NODE_OPTIONS=--max-old-space-size=3072 TZ=Asia/Shanghai corepack pnpm@11.3.0 --dir src/mihomo-dashboard-app build
+      - |
+        set -e
+        dashboard() {
+          echo "Dashboard $1"
+          corepack pnpm@11.3.0 --dir src/mihomo-dashboard-app "$@"
+          if test -r /sys/fs/cgroup/memory.peak; then
+            echo "Dashboard $1 cumulative peak bytes: $(cat /sys/fs/cgroup/memory.peak)"
+          fi
+        }
+        dashboard test:unit --maxWorkers=2
+        dashboard lint
+        # build runs tsc --noEmit before Vite. Avoid running the same check twice.
+        export DASHBOARD_CI_BUILD=1 RAYON_NUM_THREADS=2 MALLOC_ARENA_MAX=2
+        dashboard build
