@@ -1,0 +1,453 @@
+"""Host-only NET-003 regression. No live operator identities, Docker daemon, SSH or Internet."""
+import json
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import egress_fixture
+import egress_install
+from egress_host import authority, listeners, mounts, native, provision
+from egress_host.actions import Executor
+from egress_host.agent import observe
+from egress_host.common import (MAX, Rejected, canonical, decode, digest, load, read, utc, write)
+from egress_host.discovery import deployments, package_matches, mounts as trusted
+from egress_host.events import gather
+from egress_host.inventory import snapshot, exit_proof
+from egress_host.journal import Journal, exclusive
+from egress_host.registry import Registry
+from egress_host.relay import forward
+from egress_host.wire import Client, sign, ssh_args
+from test_mihomo_verge_api import MODULE as api
+
+KEY = ("app-learning", "worker", "video.download")
+MEMO = ("app-memo", "server", "google.drive")
+
+
+class Host(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name).resolve()
+        self.root = self.folder / "system"
+        egress_fixture.create(self.root, revision=7)
+        self.reg = Registry(self.root)
+        self.facts = load(self.root / "facts.json")
+        self.state = Journal(self.reg)
+        self.addCleanup(self.state.close)
+        self.now = int(time.time())
+        self.engine = self.executor()
+
+    def executor(self, **kwargs):
+        return Executor(self.reg, self.state, self.view, clock=lambda: self.now, **kwargs)
+
+    def view(self):
+        return snapshot(self.reg, self.state, self.facts, self.now, 1)
+
+    def command(self, route="media-fast", action="bind", key=KEY, lease=None):
+        current = self.state.current(key)["binding"]
+        return dict(releaseRef="rel-" + secrets.token_hex(16), action=action,
+                    bootRef=self.facts["bootRef"], inventoryDigest=self.view()["inventoryDigest"],
+                    expiresAt=utc(self.now + 90), planDigest="a" * 64, previousDigest=digest(current),
+                    binding=self.reg.binding(key, route, current["bindingRevision"] + 1, lease))
+
+    def clear(self, stream="receipt"):
+        self.state.ack(self.state.first(stream)[0])
+
+    def test_c01_deploy_db_not_package_suffix(self):
+        base = self.folder / "deploy.db" / "00"
+        base.mkdir(parents=True)
+        for i in ("first", "second", "paused"):
+            (base / i).write_bytes(b"\x00\x03key" + canonical({"deploy_id": i, "pkg_id": "one"}))
+        rows, stale = deployments(self.folder, "ID Status\nfirst 0\nsecond 0\n\n")
+        self.assertEqual(rows, dict(first="one", second="one"))
+        self.assertEqual(stale, 1)
+        (base / "first").write_bytes(b"\x00\x03key{}")
+        with self.assertRaises((KeyError, Rejected)):
+            deployments(self.folder, "ID Status\nfirst\n")
+
+    def test_c01_old_composition_no_attribution(self):
+        app = self.facts["installations"][0]
+        app["deployments"] = 2
+        self.assertIsNone(self.view()["installations"][0]["purposes"][0]["binding"])
+        app["deployments"] = 1
+        app["artifactDigest"] = "f" * 64
+        self.assertEqual(self.view()["installations"][0]["purposes"], [])
+        self.facts["unowned"] = [dict(serviceRef="docker", state="running",
+                                      instanceRef="ctr-" + str(i)) for i in range(130)]
+        groups = [r for r in self.view()["installations"] if r["appRef"] == "host-unattributed"]
+        self.assertEqual([len(r["instances"]) for r in groups], [128, 2])
+
+    def test_c01_exact_archive_not_version_only(self):
+        name = self.folder / "app.lpk"
+        write(name, b"one")
+        import hashlib
+        app = {"installationRef": "app", "packageDigest": hashlib.sha256(b"one").hexdigest()}
+        self.assertTrue(package_matches(self.reg, app, name))
+        self.assertTrue(package_matches(self.reg, app, name))
+        write(name, b"two")
+        self.assertFalse(package_matches(self.reg, app, name))
+
+    def test_c02_incomplete_source_cannot_execute(self):
+        self.facts["sources"]["docker"] = "failed"
+        self.assertFalse(self.view()["complete"])
+        self.assertEqual(self.engine.execute(self.command())["phase"], "blocked")
+
+    def test_c02_changed_deployment_fence(self):
+        proposal = self.command()
+        self.facts["bootRef"] = "changed"
+        self.assertEqual(self.engine.execute(proposal)["reason"], "EVIDENCE_STALE")
+
+    def test_c03_same_port_different_role(self):
+        egress_fixture.create(self.folder / "other", label="b")
+        b = Registry(self.folder / "other")
+        self.assertEqual(b.profiles["build-safe"]["url"], self.reg.profiles["ai-fixed"]["url"])
+        self.assertNotIn("ai-fixed", b.profiles)
+        with self.assertRaises(Rejected):
+            b.binding(KEY, "ai-fixed", 1)
+
+    def test_c04_identity_and_expiry(self):
+        obs = exit_proof("0" * 64, "1.1.1.1", self.now)
+        address = obs["exitRef"]
+        self.assertNotIn("1.1.1.1", str(obs))
+        name = self.facts["endpointStatus"]["endpoint-other"]
+        name["exit"] = exit_proof("0" * 64, "1.1.1.1", self.now, expected=address)
+        before = self.view()["inventoryDigest"]
+        self.assertTrue(self.view()["endpoints"][-1]["healthy"])
+        self.now += 1
+        name["exit"] = exit_proof("0" * 64, "1.1.1.1", self.now, expected=address)
+        self.assertEqual(before, self.view()["inventoryDigest"])
+        name["exit"] = exit_proof("0" * 64, "1.0.0.1", self.now, expected=address)
+        self.assertFalse(self.view()["endpoints"][-1]["healthy"])
+        self.now += 601
+        self.assertNotIn("exit", self.view()["endpoints"][-1])
+        with self.assertRaises(Rejected):
+            exit_proof("0" * 64, "127.0.0.1", self.now)
+
+    def test_c05_c07_no_shared_mutation_cycle(self):
+        self.reg.endpoints["endpoint-fast"]["dependencies"] = ["endpoint-default"]
+        self.reg.endpoints["endpoint-default"]["dependencies"] = ["endpoint-fast"]
+        self.assertEqual(self.engine.execute(self.command())["reason"], "POLICY_CONFLICT")
+        self.assertEqual(self.state.current(KEY)["binding"]["bindingRevision"], 7)
+
+    def test_c17_cross_signature_domain(self):
+        grant = load(self.root / "observer.json")
+        key = grant["keyHex"]
+        cfg = dict(hostRef=self.reg.host, generation=1, grants={grant["keyRef"]: grant})
+        m = dict(apiVersion="net003/v1", keyRef=grant["keyRef"], hostRef=self.reg.host,
+                 generation=1, nonce="a" * 32, issuedAt=utc(), payload={})
+        req = dict(m, signature=sign(key, "heartbeat", m, "request"))
+        response = dict(m, signature=sign(key, "heartbeat", m, "response"))
+        frame = {"op": "heartbeat", "body": req}
+        self.assertEqual(forward(frame, cfg, lambda op, data: response), response)
+        for bad in (dict(frame, op="poll"), dict(frame, op="evidence"),
+                    dict(frame, body=dict(req, hostRef="other")),
+                    dict(frame, body=dict(req, issuedAt=utc(self.now - 200)))):
+            with self.assertRaises(Rejected):
+                forward(bad, cfg, lambda op, data: response)
+        for reject in (req, {"accepted": True}, dict(response, nonce="f" * 32)):
+            with self.assertRaises(Rejected):
+                forward(frame, cfg, lambda op, data: reject)
+        with self.assertRaises(Rejected):
+            Client(self.reg, "observer").exchange("poll", {})
+
+    def test_c17_noncanonical_input(self):
+        for raw in (b'{"k":1,"k":1}', b'{"k":NaN}', b'{"k":0.5}', b"[]" , b" " * (MAX + 1)):
+            with self.assertRaises(Rejected):
+                decode(raw)
+        with self.assertRaises(Rejected):
+            ssh_args(self.root, "127.0.0.1")
+        argv = ssh_args(self.root, "10.2.0.1")
+        for item in ("-T", "-oClearAllForwardings=yes", "-oControlPath=none", "-oIdentityAgent=none"):
+            self.assertIn(item, argv)
+
+    def test_dev_grants_only_for_active_relay(self):
+        common = dict(hostRef="host-dev", generation=1)
+        data = dict(apiVersion=provision.VERSION, grants=[
+            dict(common, keyRef="k-a", scope="observer", sources=["app"], keyHex="b" * 64),
+            dict(common, keyRef="k-b", scope="executor", keyHex="a" * 64),
+            dict(common, keyRef="k-c", scope="owner", keyHex="c" * 64, owner="native",
+                 installationRef="dev-agent", installationGeneration=1, serviceRef="agent",
+                 purposeRef="storage.read")])
+        cfg = provision.dev_registry(data, "10.10.3.5", "10.10.3.4")
+        public = provision.dev_public(data)
+        self.assertNotIn("keyHex", str(public))
+        write(self.root / "dev-scopes.json", public)
+        with self.assertRaises(FileNotFoundError):
+            provision.export_dev(self.root)
+        write(self.root / "relay.json", cfg)
+        self.assertEqual(provision.export_dev(self.root), data)
+        public["items"][0]["generation"] = 2
+        write(self.root / "dev-scopes.json", public)
+        with self.assertRaises(Rejected):
+            provision.export_dev(self.root)
+
+    def test_c17_effective_sshd(self):
+        good = ("permituserenvironment no\nforcecommand none\nauthorizedkeyscommand none\n"
+                "authorizedkeysfile .ssh/authorized_keys\nacceptenv LANG\nacceptenv LC_*\n")
+        authority.effective(good)
+        with self.assertRaises(Rejected):
+            authority.effective(good + "acceptenv LD_*\n")
+        with self.assertRaises(Rejected):
+            authority.effective(good.replace("environment no", "environment yes"))
+
+    def test_c19_full_table_preflight(self):
+        k = api.PINNED_LISTENERS_KEY
+        old = {k: [dict(name="keep", port=25000, proxy="retained")], "other": [1]}
+        req = dict(expected=digest(old), catalog={"candidate": dict(port=25001, proxy="new")},
+                   listenerRef="candidate", remove=False)
+        profile = "mode: rule\nrules:\n  - MATCH,REJECT\n"
+        updated, rendered = listeners.preview(api, old, {}, req, {"retained", "new"}, set(), profile)
+        self.assertEqual(updated[k][0], old[k][0])
+        self.assertEqual(updated["other"], [1])
+        self.assertIn("candidate", rendered)
+        for available, reserved in [({"retained"}, set()), ({"retained", "new"}, {25001})]:
+            with self.assertRaises(Rejected):
+                listeners.preview(api, old, {}, req, available, reserved, profile)
+        with self.assertRaises(Rejected):
+            listeners.preview(api, updated, {}, req, {"retained", "new"}, set(), profile)
+
+    def test_c19_c28_rollback(self):
+        before = dict(overlay=[], bridge="a", socket="b", service="c", selection="d")
+        after = dict(before, overlay=[1], socket="other")
+        for j, (flags, expected) in enumerate([((False, False, False), "blocked"),
+                                              ((True, False, True), "rolled-back"),
+                                              ((True, False, False), "recovery-required"),
+                                              ((True, True, False), "verified-in-isolation")]):
+            path = self.folder / ("test" + str(j))
+            path.mkdir()
+            self.assertEqual(listeners.rehearse(path, before, after, *flags), expected)
+            self.assertEqual(load(path / "previous.json"), before)
+            if expected == "rolled-back":
+                self.assertEqual(load(path / "simulation.json"), before)
+
+    def test_c20_durable_receipt_and_restore(self):
+        task = self.command()
+        result = self.engine.execute(task)
+        self.assertEqual(result["phase"], "verified")
+        self.clear()
+        self.assertEqual(self.engine.execute(task), result)
+        self.clear()
+        with self.assertRaises(Rejected):
+            self.engine.execute(dict(task, planDigest="f" * 64))
+        restored = self.engine.execute(self.command("shared-rules", "restore"))
+        self.assertEqual(restored["bindingRevision"], 9)
+        self.assertEqual(load(self.reg.location(KEY))["profileRef"], "shared-rules")
+
+    def test_c21_expiry_local_only(self):
+        self.engine.execute(self.command(lease=utc(self.now + 20)))
+        self.clear()
+        self.now += 20
+        self.engine.recover()
+        self.assertEqual(self.state.first("receipt")[1]["phase"], "rolled-back")
+        self.assertEqual(load(self.reg.location(KEY))["bindingRevision"], 9)
+
+    def test_c21_same_bytes_new_file_preserved(self):
+        self.engine.execute(self.command(lease=utc(self.now + 10)))
+        self.clear()
+        path = self.reg.location(KEY)
+        write(path, load(path), 0o444)
+        self.now += 10
+        self.engine.recover()
+        self.assertEqual(self.state.first("receipt")[1]["phase"], "recovery-required")
+        self.assertEqual(load(path)["bindingRevision"], 8)
+
+    def test_c28_uncertain_replace_blocks_consumers(self):
+        path = self.reg.location(KEY)
+        marker = path.with_suffix(".pending")
+
+        def uncertain(*args):
+            self.assertTrue(marker.exists())
+            write(*args)
+            raise OSError(28, "out of space")
+
+        result = self.executor(replace=uncertain).execute(self.command())
+        self.assertEqual(result["phase"], "recovery-required")
+        self.assertTrue(marker.exists())
+        self.assertIsNone(self.view()["installations"][0]["purposes"][0]["binding"])
+        self.assertFalse(self.reg.location(MEMO).with_suffix(".pending").exists())
+
+    def test_c28_no_overwrite_orphan(self):
+        marker = self.reg.location(KEY).with_suffix(".pending")
+        proposal = self.command()
+        write(marker, b"independent")
+        self.assertEqual(self.engine.execute(proposal)["phase"], "blocked")
+        self.assertEqual(marker.read_bytes(), b"independent")
+
+    def test_c28_crash_after_commit(self):
+        with patch.object(self.engine, "_unfence", side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.engine.execute(self.command())
+        self.assertTrue(self.reg.location(KEY).with_suffix(".pending").exists())
+        self.engine.recover()
+        self.assertFalse(self.reg.location(KEY).with_suffix(".pending").exists())
+        self.assertEqual(self.state.pending("receipt"), 1)
+
+    def test_c28_offline_lkg(self):
+        before = self.state.current(KEY)
+        class Offline:
+            def exchange(self, op, data):
+                raise OSError()
+        for _ in range(2):
+            with self.assertRaises(OSError):
+                observe(self.reg, self.state, self.facts, Offline())
+        self.assertEqual(self.state.pending("snapshot"), 1)
+        self.assertEqual(self.state.current(KEY), before)
+
+    def test_c38_retiring_health_does_not_waive_upstream(self):
+        self.engine.execute(self.command())
+        self.clear()
+        self.facts["endpointStatus"]["endpoint-fast"]["healthy"] = False
+        fast = self.reg.endpoints["endpoint-fast"]
+        fast["dependencies"] = ["endpoint-other"]
+        self.assertEqual(self.engine.execute(self.command("shared-rules", "restore"))["phase"], "blocked")
+        self.clear()
+        fast["dependencies"] = []
+        self.assertEqual(self.engine.execute(self.command("shared-rules", "restore"))["phase"], "verified")
+
+    def test_owner_isolated_and_no_hot_switch(self):
+        grant = load(self.root / "owner-memo.json")
+        proposal = self.command("shared-rules", "maintain", MEMO)
+        proposal.update(previousManaged=False, targetManaged=True, restoreRef=None, owner="deployment")
+        owner = self.executor(owner_grant=grant, approved=proposal["releaseRef"])
+        self.assertEqual(owner.execute(proposal)["phase"], "verified")
+        self.assertTrue(self.state.current(MEMO)["managed"])
+        self.clear(owner.stream)
+        req = self.command("media-fast", "maintain", MEMO)
+        req.update(previousManaged=True, targetManaged=True, restoreRef=None, owner="deployment")
+        owner = self.executor(owner_grant=grant, approved=req["releaseRef"])
+        self.assertEqual(owner.execute(req)["reason"], "PREFLIGHT_FAILED")
+        self.assertEqual(self.engine.execute(self.command("shared-rules", "bind", MEMO))["reason"],
+                         "AUTH_SCOPE")
+
+    def test_owner_resume_requires_real_confirmation(self):
+        class Production:
+            fixture = False
+            def __getattr__(_, key):
+                return getattr(self.reg, key)
+        req = self.command("shared-rules", "maintain", MEMO)
+        req.update(previousManaged=False, targetManaged=True, restoreRef=None, owner="deployment")
+        grant = load(self.root / "owner-memo.json")
+        confirmed = False
+        engine = Executor(Production(), self.state, self.view, owner_grant=grant,
+                          approved=req["releaseRef"], owner_verify=lambda k, b: confirmed)
+        with self.assertRaisesRegex(Rejected, "OWNER_READBACK_REQUIRED"):
+            engine.execute(req)
+        self.assertEqual(self.state.pending(engine.stream), 0)
+        self.assertEqual(self.state.current(MEMO)["binding"]["bindingRevision"], 7)
+        confirmed = True
+        self.assertEqual(engine.recover()["phase"], "verified")
+        self.assertEqual(self.state.current(MEMO)["binding"]["bindingRevision"], 8)
+
+    def test_native_readback_and_mount_alias(self):
+        app = self.reg.apps["app-memo"]
+        command = []
+        def respond(*args, **kwargs):
+            command.extend(args)
+            return '{"state":"configured","bindingRevision":7}'
+        app["package"] = native.PACKAGES["stackmemo"]
+        result = native.readback(self.reg, app, "server", "a" * 64, {}, respond)
+        self.assertTrue(result["google.drive"])
+        self.assertEqual(command[:3], ["/lzcsys/bin/lzc-docker", "exec", "a" * 64])
+        sent = json.loads(mounts.render(self.reg, "app-memo", mounts.BASES["stackmemo"][0]))
+        server = sent["services"]["server"]
+        self.assertEqual(server["restart"], "unless-stopped")
+        records = [dict(Source=src, Destination=dst, RW=mode == "rw", Type="bind")
+                   for src, dst, mode in (i.split(":") for i in server["volumes"])]
+        self.assertTrue(trusted(self.reg, "app-memo", server["environment"], records))
+        records.append(dict(Source=str(self.reg.root.parent), Destination="/data", RW=True, Type="bind"))
+        self.assertFalse(trusted(self.reg, "app-memo", server["environment"], records))
+        with self.assertRaises(Rejected):
+            mounts.render(self.reg, "app-memo", b"unreviewed")
+
+    def test_existing_override_no_clobber(self):
+        app = self.reg.apps["app-learning"]
+        app["package"] = native.PACKAGES["assetizer"]
+        self.reg.mappings["app-learning"]["purposes"].append({"serviceRef": "web", "profiles": {}})
+        folder = self.folder / "override"
+        folder.mkdir()
+        path = folder / (app["package"] + ".override.yml")
+        write(path, b"independent")
+        with self.assertRaises(Rejected):
+            mounts.change(self.reg, self.state, "app-learning", "mount", self.folder)
+        self.assertEqual(read(path), b"independent")
+
+    def test_native_refuses_unknown_scope(self):
+        key = self.reg.location(MEMO)
+        write(key, load(key), 0o444)
+        self.assertIsNone(self.view()["installations"][1]["purposes"][0]["binding"])
+        self.facts["installations"][1]["instances"][0]["readback"] = {}
+        with self.assertRaises(Rejected):
+            native.readback(self.reg, self.reg.apps["app-memo"], "server", "b" * 64, {}, None)
+
+    def test_explicit_gap_signed_outbox(self):
+        spool = self.root / "spools/app-learning"
+        (spool / "bad.json").symlink_to(self.reg.location(KEY))
+        write(spool / "gap", b"")
+        gather(self.reg, self.state, self.view(), self.now)
+        self.assertTrue(self.state.first("evidence")[1]["gap"])
+        self.assertFalse((spool / "gap").exists())
+        self.assertTrue((spool / "bad.json").is_symlink())
+
+    def test_report_binding_order_and_job_dedup(self):
+        spool = self.root / "spools/app-learning"
+        report = dict(apiVersion="net003/v1", kind="EgressReport", eventRef="ev-a", hostRef="host-a",
+                      installationRef="app-learning", generation=1, serviceRef="worker", appRef="assetizer",
+                      purposeRef="video.download", bindingRevision=7, endpointRef="endpoint-default",
+                      observedAt=utc(self.now), type="business", outcome="ok", family="ipv4",
+                      protocol="https", attemptRef="try-a",
+                      job=dict(jobRef="job-a", state="succeeded", durationMs=100, gap=False))
+        for name in ("ev-a", "ev-b"):
+            write(spool / (name + ".json"), dict(report, eventRef=name))
+        gather(self.reg, self.state, self.view(), self.now)
+        batch = self.state.first("evidence")[1]
+        self.assertEqual((len(batch["events"]), len(batch["jobs"])), (1, 1))
+        self.assertTrue(batch["gap"])
+
+    def test_fixed_lock(self):
+        with exclusive(self.reg.root):
+            with self.assertRaises(RuntimeError):
+                with exclusive(self.reg.root):
+                    self.fail()
+
+    def test_installer_replaces_only_verified_code_and_can_revert(self):
+        entry = Path(egress_install.__file__)
+        config = self.folder / "registry.json"
+        write(config, {"hostRef": "host-dev", "fixture": False})
+        payload = subprocess.check_output([sys.executable, "-I", "-B", str(entry), "build", str(config)])
+        root = self.folder / "host"
+        prior = egress_install.install("dev", payload, root)
+        self.assertEqual(prior, egress_install.verify(root / "bin"))
+        with self.assertRaises(FileExistsError):
+            egress_install.install("dev", payload, root)
+        candidate = root / "candidate"
+        egress_install.unpack(payload, candidate, "dev")
+        saved = root / "save"
+        self.assertEqual(egress_install.swap(root, candidate, saved), prior)
+        self.assertEqual(egress_install.swap(root, saved, root / "retained"), prior)
+        self.assertFalse((root / "code-transition").exists())
+        changed = root / "retained" / "egress-host.py"
+        changed.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            egress_install.swap(root, root / "retained", root / "new")
+        self.assertEqual(prior, egress_install.verify(root / "bin"))
+        self.assertEqual((root / "registry.json").read_bytes(), config.read_bytes())
+
+    def test_installer_archive_rejects_unexpected_code(self):
+        import io
+        import zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("../other.py", "raise ValueError()")
+        with self.assertRaises(ValueError):
+            egress_install.unpack(buf.getvalue(), self.folder / "candidate", "dev")
+        self.assertFalse((self.folder / "other.py").exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

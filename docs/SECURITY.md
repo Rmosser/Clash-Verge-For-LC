@@ -34,3 +34,5 @@
 ## 额外说明
 
 `deploy/` 下的 compose 目录需要 `host network`、`NET_ADMIN` 和 `/dev/net/tun`，属于高权限网络方案。它不是当前仓库默认部署路径。
+
+NET-003 的双机发现、独立授权及维护流程见[应用出口接入与撤回](APP_EGRESS.md)。

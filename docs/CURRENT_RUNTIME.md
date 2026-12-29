@@ -146,3 +146,5 @@ bash scripts/deploy_microserver.sh --confirm
 ```bash
 systemctl stop mihomo
 ```
+
+NET-003 的双机发现、独立授权及维护流程见[应用出口接入与撤回](APP_EGRESS.md)。

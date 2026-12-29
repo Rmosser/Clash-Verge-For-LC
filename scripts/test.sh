@@ -37,3 +37,6 @@ python3 -B scripts/test_restore_recovery.py
 
 echo "==> resolved interface re-probe drill"
 bash scripts/test_resolved_sync_reprobe.sh
+
+echo "==> local egress inventory and transaction contract"
+python3 -I -B scripts/test_egress.py

@@ -66,3 +66,5 @@ Mihomo core 更新默认固定为 `v1.19.36`。升级时使用
 - 写入、删除、重启、安装、升级和回滚必须带脚本规定的 `--confirm`；只读 `selfcheck.sh`、`audit_proxy_egress.sh`、`mihomo-manager status/logs/version` 仍会执行只读身份预检
 - 改网络前先看 [../docs/LAZYCAT_NETWORK_REPORT.md](../docs/LAZYCAT_NETWORK_REPORT.md)
 - 重启恢复和机器差异看 [../docs/HOST_NATIVE_RUNBOOK.md](../docs/HOST_NATIVE_RUNBOOK.md)
+
+[应用出口工具](../docs/APP_EGRESS.md)包含离线登记、库存、受限执行、安装和撤回。CI 仅运行合成测试。
