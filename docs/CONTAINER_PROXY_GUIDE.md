@@ -147,3 +147,5 @@ Node.js 内置 `fetch` 不保证读取 `HTTP(S)_PROXY`。如果容器里的 Node
 ```bash
 NODE_OPTIONS=--require ./proxy-bootstrap.cjs node app.js
 ```
+
+NET-003 的双机发现、独立授权及维护流程见[应用出口接入与撤回](APP_EGRESS.md)。

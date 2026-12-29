@@ -60,3 +60,5 @@ CI 依次执行 Dashboard 单测、lint 和构建。Vitest 最多并行处理两
 记录时使用平台按相同周期采样的步骤数据，避免把采样峰值与内核峰值混用。
 
 CI 镜像、插件 digest、内存约束和无 secret 边界以 workflow 为准；GitHub required check 和运行态 smoke 仍须分别实时核实。
+
+NET-003 的双机发现、独立授权及维护流程见[应用出口接入与撤回](APP_EGRESS.md)。

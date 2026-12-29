@@ -10,3 +10,5 @@
 - **文档检查** 用 `python3 -I -B scripts/check_docs.py --all`，范围见[文档检查规则](doc-sync-rules.json)。[Woodpecker](../.woodpecker/woodpecker-harness.yaml) 在 PR 和 main 推送时运行。
 
 历史资料包括[设计文档](PRD.md)、[事故复盘](planning/)、[v2.5.2 迁移方案](plans/clash-verge-rev-v2.5.2-webport.md)和[已完成计划](exec-plans/completed/)。
+
+NET-003 的双机发现、独立授权及维护流程见[应用出口接入与撤回](APP_EGRESS.md)。
