@@ -33,9 +33,11 @@ case "$operation" in
     [[ $# == 1 && "$1" =~ ^[a-z][a-z0-9._-]{0,95}$ ]] || exit 2
     cmd="$fixed $operation --target $1 --confirm"
     ;;
-  export-grants|dev-key|relay-enable|relay-revoke|discover|run|enroll|status|observe)
+  export-grants|export-dev-grants|dev-key|relay-enable|relay-revoke|discover|run|enroll|status|observe)
     [[ $# == 0 ]] || exit 2
-    if [[ "$operation" == export-grants ]]; then
+    if [[ "$operation" == relay-* ]]; then [[ "$machine" == space ]] || exit 2; fi
+    if [[ "$operation" == export-grants || "$operation" == export-dev-grants ]]; then
+      [[ "$operation" == export-grants || "$machine" == space ]] || exit 2
       [[ -p /dev/stdout ]] || { echo 'Use a private pipe to the grant importer.' >&2; exit 2; }
     fi
     if [[ "$operation" == observe ]]; then
@@ -47,7 +49,7 @@ case "$operation" in
   *) exit 2;;
 esac
 
-mihomo_require_apply_confirmation "$host" root 1 "$operation"
+mihomo_require_apply_confirmation "$host" root 1 "$operation" >&2
 function invoke_egress_controller() {
   ssh -T -a -x -oControlMaster=no -oControlPath=none -oBatchMode=yes -oIdentitiesOnly=yes \
     -oStrictHostKeyChecking=yes -oGlobalKnownHostsFile=/dev/null -oClearAllForwardings=yes \
@@ -57,6 +59,22 @@ function invoke_egress_controller() {
 case "$operation" in
   install|upgrade)
     python3 -I -B scripts/egress_install.py build "$1" | invoke_egress_controller;;
+  export-grants|export-dev-grants)
+    expected="$machine"
+    if [[ "$operation" == export-dev-grants ]]; then expected=dev; fi
+    # Buffer exactly one bounded document. A remote greeting must not enter the private pipe.
+    invoke_egress_controller </dev/null | python3 -I -B -c 'import json,sys
+try:
+    raw=sys.stdin.buffer.read(65537)
+    doc=json.loads(raw)
+    valid=(len(raw) <= 65536 and set(doc)=={"apiVersion","grants"} and
+           doc["apiVersion"]=="net003/v1" and isinstance(doc["grants"], list) and
+           2<=len(doc["grants"])<=128 and
+           all(r["hostRef"]=="host-"+sys.argv[1] for r in doc["grants"]))
+except Exception:
+    valid=False
+if not valid: sys.exit(2)
+sys.stdout.buffer.write(raw)' "$expected";;
   dev-key)
     [[ "$machine" == dev && ! -t 0 ]] || exit 2
     python3 -I -B -c 'import json,sys

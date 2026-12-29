@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import secrets
 import subprocess
+import os
 import sys
 import tempfile
 import time
@@ -165,6 +166,30 @@ class Host(unittest.TestCase):
         argv = ssh_args(self.root, "10.2.0.1")
         for item in ("-T", "-oClearAllForwardings=yes", "-oControlPath=none", "-oIdentityAgent=none"):
             self.assertIn(item, argv)
+
+    def test_admin_export_only_to_pipe_and_dev_from_space(self):
+        # The isolated copy has neither real SSH nor a real host checker.
+        scripts = self.folder / "scripts"
+        scripts.mkdir()
+        wrapper = scripts / "egress_remote.sh"
+        wrapper.write_bytes(Path(__file__).with_name(wrapper.name).read_bytes())
+        (scripts / "_lib_deploy_settings.sh").write_text(
+            'mihomo_require_apply_confirmation() { echo checking; MIHOMO_KNOWN_HOSTS_FILE=mock; }\n'
+            'ssh() { printf "%s" "$SAMPLE"; }\n')
+        good = canonical(dict(apiVersion="net003/v1", grants=[{"hostRef": "host-dev"}] * 2))
+        argv = ["bash", str(wrapper), "--confirm"]
+        def attempt(host, sample=good, op="export-dev-grants", target=subprocess.PIPE):
+            return subprocess.run(argv + [host, op], stdout=target, stderr=subprocess.PIPE,
+                                  env=dict(PATH=str(Path(sys.executable).parent) + ":/usr/bin:/bin", SAMPLE=sample.decode()))
+        self.assertEqual(attempt("space").stdout, good)
+        self.assertEqual(attempt("dev", op="export-grants").stdout, good)
+        for result in (attempt("dev"), attempt("space", b"notice" + good),
+                       attempt("space", op="export-grants")):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+        with (self.folder / "not-a-pipe").open("wb") as out:
+            self.assertNotEqual(attempt("space", target=out).returncode, 0)
+            self.assertEqual(out.tell(), 0)
 
     def test_dev_grants_only_for_active_relay(self):
         common = dict(hostRef="host-dev", generation=1)
@@ -385,6 +410,67 @@ class Host(unittest.TestCase):
         with self.assertRaises(Rejected):
             native.readback(self.reg, self.reg.apps["app-memo"], "server", "b" * 64, {}, None)
 
+    def test_expiry_never_rewrites_evidence_or_deletes_control(self):
+        old = dict(observedAt=utc(self.now - 7 * 86400 - 1))
+        new = dict(observedAt=utc(self.now))
+        expired = dict(bootRef="boot-a", seq=4, events=[new, old], observedAt=utc(self.now))
+        fresh = dict(expired, seq=5, events=[new])
+        with self.state.db:
+            self.state.enqueue("evidence", expired)
+            self.state.enqueue("evidence", fresh)
+            self.state.enqueue("receipt", expired)
+        self.state.discard_stale_evidence(self.now)
+        self.assertEqual(self.state.pending("evidence"), 1)
+        self.assertEqual(self.state.first("evidence")[1], fresh)
+        self.assertEqual(self.state.first("receipt")[1], expired)
+        self.assertEqual(next(self.state.rows("retired-evidence"))[1]["digest"], digest(expired))
+        self.state.ack(self.state.first("evidence")[0])
+        gather(self.reg, self.state, self.view(), self.now)
+        self.assertTrue(self.state.first("evidence")[1]["gap"])
+
+    def test_revocation_needs_no_enrollment_or_database(self):
+        import importlib.util
+        script = Path(__file__).resolve().parents[1] / "infra/microserver/egress-host.py"
+        spec = importlib.util.spec_from_file_location("local_egress", script)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        with patch.object(sys, "argv", [str(script), "relay-revoke", "--confirm"]), \
+             patch.object(cli, "Registry", side_effect=AssertionError), \
+             patch.object(cli, "Journal", side_effect=AssertionError), \
+             patch.object(authority, "authorization_lock"), \
+             patch.object(authority, "revoke") as revoke, patch("builtins.print"):
+            cli.main()
+            revoke.assert_called_once_with(authority.FIXED)
+
+    def test_emergency_revocation_in_isolated_directory(self):
+        import base64
+        public = base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + b"z" * 32).decode()
+        line = authority.restricted("10.10.5.6", public)
+        keys = self.folder / "keys"
+        root = self.folder / "emergency"
+        root.mkdir(mode=0o700)
+        write(root / "relay.json", b"corrupt")
+        write(root / "relay-entry", line)
+        write(keys, b"other\n" + line + b"later\n")
+        change = authority._change
+        # The test account need not have root privileges. Retain the real
+        # path/uid checks on the private fixture, never on system files.
+        def isolated_change(parent, path, raw, adding):
+            self.assertEqual(path, authority.KEYS)
+            with patch.object(authority, "os", os):
+                return change(parent, keys, raw, adding)
+        uid = os.geteuid()
+        with patch.object(authority, "FIXED", root), \
+             patch.object(authority, "_change", isolated_change), \
+             patch.object(authority, "os", wraps=os) as api_os:
+            api_os.geteuid.return_value = 0
+            api_os.O_CREAT, api_os.O_RDWR, api_os.O_NOFOLLOW = os.O_CREAT, os.O_RDWR, os.O_NOFOLLOW
+            with authority.authorization_lock(root):
+                authority.revoke(root)
+        self.assertEqual(uid, os.geteuid())
+        self.assertFalse((root / "relay.json").exists())
+        self.assertEqual(read(keys), b"other\nlater\n")
+
     def test_explicit_gap_signed_outbox(self):
         spool = self.root / "spools/app-learning"
         (spool / "bad.json").symlink_to(self.reg.location(KEY))
@@ -408,6 +494,64 @@ class Host(unittest.TestCase):
         batch = self.state.first("evidence")[1]
         self.assertEqual((len(batch["events"]), len(batch["jobs"])), (1, 1))
         self.assertTrue(batch["gap"])
+
+    def test_maintenance_requires_no_lease_owner_or_in_doubt(self):
+        self.state.require_quiescent()
+        for kind in ("intent", "prepared", "fence", "blocked", "unresolved", "active"):
+            with self.state.db:
+                self.state.put(kind, "example", {"after": {"validUntil": utc(self.now)}})
+            with self.assertRaises(Rejected):
+                self.state.require_quiescent()
+            with self.state.db:
+                self.state.db.execute("DELETE FROM entries WHERE kind=? AND k='example'", (kind,))
+        for stream in ("receipt", "attest/key-a"):
+            with self.state.db:
+                self.state.enqueue(stream, {})
+            with self.assertRaises(Rejected):
+                self.state.require_quiescent()
+            self.state.ack(self.state.first(stream)[0])
+        self.state.require_quiescent()
+
+    def test_schedule_conflicts_and_owned_revoke(self):
+        system, vendor = self.folder / "user", self.folder / "vendor"
+        system.mkdir(mode=0o700)
+        vendor.mkdir(mode=0o700)
+        timer = "lzc-egress.timer"
+        link = system / "timers.target.wants" / timer
+        unit = system / timer
+        calls = []
+        def show(command, name):
+            path = system / name
+            state = ("enabled" if link.exists() else "disabled") if name == timer else "static"
+            return dict(LoadState="loaded" if path.exists() else "not-found",
+                        FragmentPath=str(path) if path.exists() else "", ActiveState="inactive",
+                        DropInPaths="", UnitFileState=state if path.exists() else "")
+        def run(args, **kw):
+            calls.append(args[2])
+        with patch.object(egress_install, "unit_view", side_effect=show), \
+             patch.object(subprocess, "run", side_effect=run), \
+             patch.object(subprocess, "check_output", return_value=f"{system} {vendor}"):
+            for path in (vendor / timer, vendor / (timer + ".d"), vendor / "a.wants" / timer):
+                path.parent.mkdir(exist_ok=True)
+                write(path, b"preexisting")
+                with self.assertRaises(ValueError):
+                    egress_install.schedule(True, self.root, system)
+                self.assertEqual(read(path), b"preexisting")
+                self.assertFalse(unit.exists())
+                path.unlink()
+            egress_install.schedule(True, self.root, system)
+            self.assertEqual(calls[-1], "start")
+            self.assertEqual(link.resolve(), unit)
+            with patch.object(egress_install, "unit_view",
+                              side_effect=lambda c, n: dict(show(c,n), DropInPaths="other.conf")):
+                with self.assertRaises(ValueError):
+                    egress_install.schedule(False, self.root, system)
+            self.assertNotIn("stop", calls)
+            self.assertTrue(link.exists())
+            egress_install.schedule(False, self.root, system)
+            self.assertIn("stop", calls)
+            self.assertFalse(link.is_symlink())
+            self.assertFalse(unit.exists())
 
     def test_fixed_lock(self):
         with exclusive(self.reg.root):

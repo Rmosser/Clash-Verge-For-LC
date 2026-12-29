@@ -1,5 +1,7 @@
 """Private host provisioning only. Never imported from the signed request/response path."""
 import base64
+import contextlib
+import re
 import fcntl
 import hashlib
 import os
@@ -117,6 +119,18 @@ def _change(root, path, line, adding):
         require(read(path, 262144, private=True) == new, "RECOVERY_REQUIRED")
 
 
+@contextlib.contextmanager
+def authorization_lock(root):
+    require(root == FIXED and os.geteuid() == 0)
+    directory(root)
+    fd = os.open(root / "relay-admin.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def enable(root, key, config):
     require(root == FIXED and os.geteuid() == 0)
     network_check(config)
@@ -132,6 +146,11 @@ def revoke(root):
     require(root == FIXED and os.geteuid() == 0)
     directory(root)
     line = read(root / "relay-entry", 4096, private=True)
+    # Only the exact restricted entry generated here may be revoked. The
+    # emergency path must not trust the registry or need a usable SQLite DB.
+    match = re.match(rb'restrict,from="([0-9.]+)",command=', line)
+    require(match and line == restricted(match.group(1).decode(), line.split()[-2].decode()),
+            "AUTH_SCOPE")
     config = root / "relay.json"
     if config.exists():
         config.unlink()

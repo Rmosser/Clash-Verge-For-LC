@@ -56,8 +56,8 @@ def file_identity(path):
 
 def change(reg, state, install, action, base=PKGM):
     app = reg.apps[ref(install)]
-    require(action in {"plan", "mount", "unmount"} and not state.pending("receipt"))
-    require(not list(state.rows("prepared")) and not list(state.rows("intent")))
+    require(action in {"plan", "mount", "unmount"})
+    state.require_quiescent()
     package = app["package"]
     previous = state.get("mount", install)
     folder = base / "override"

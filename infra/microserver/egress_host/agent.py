@@ -42,6 +42,7 @@ def observe(reg, state, facts, client):
                                     "observedAt": utc(now), "healthy": view["complete"]})
     flush(state, client, "snapshot")
     flush(state, client, "heartbeat")
+    state.discard_stale_evidence(int(time.time()))
     if view["complete"]:
         gather(reg, state, view, now, starts=facts.get("starts"))
     flush(state, client, "evidence")

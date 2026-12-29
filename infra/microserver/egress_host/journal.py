@@ -6,7 +6,7 @@ import sqlite3
 import time
 
 from .registry import stamp
-from .common import (canonical, decode, integer, require, sync_dir, write)
+from .common import (canonical, decode, digest, epoch, integer, require, sync_dir, write)
 
 
 @contextlib.contextmanager
@@ -127,9 +127,32 @@ class Journal:
         with self.db:
             self.db.execute("DELETE FROM queue WHERE id=?", (item_id,))
 
+    def require_quiescent(self):
+        require(not self.db.execute(
+            "SELECT 1 FROM queue WHERE op='receipt' OR op LIKE 'attest/%' LIMIT 1").fetchone())
+        for kind in ("intent", "prepared", "fence", "blocked", "unresolved"):
+            require(not next(self.rows(kind), None), "RECOVERY_REQUIRED")
+        require(all(tx["after"]["validUntil"] is None for _, tx in self.rows("active")),
+                "RECOVERY_REQUIRED")
+
+    def discard_stale_evidence(self, now):
+        # Expiry is by event, not batch creation. Never re-use a possibly accepted
+        # sequence for different bytes. Keep a bounded audit digest, flag a gap,
+        # and leave all control streams and acknowledgments untouched.
+        with self.db:
+            for row, raw in self.db.execute("SELECT id,payload FROM queue WHERE op='evidence' ORDER BY id").fetchall():
+                batch = decode(raw)
+                if all(epoch(item["observedAt"]) >= now - 7 * 86400 for item in batch["events"]):
+                    continue
+                self.put("retired-evidence", str(row), {
+                    "at": now, "digest": digest(batch), "seq": batch["seq"],
+                    "bootRef": batch["bootRef"], "count": len(batch["events"])})
+                self.put("flag", "overflow", {"at": now})
+                self.db.execute("DELETE FROM queue WHERE op='evidence' AND id=?", (row,))
+
     def prune(self, now):
         with self.db:
-            self.db.execute("DELETE FROM entries WHERE kind IN ('event','job','history','snapshot') "
+            self.db.execute("DELETE FROM entries WHERE kind IN ('event','job','history','snapshot','retired-evidence') "
                             "AND updated<?", (now - 7 * 86400,))
             # Do not prune current bindings, pending recoveries, leases or unacknowledged receipts.
             self.db.execute("DELETE FROM entries WHERE kind='terminal' AND updated<?",

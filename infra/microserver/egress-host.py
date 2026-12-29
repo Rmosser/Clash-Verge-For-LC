@@ -34,6 +34,13 @@ def main():
         require(len(sys.argv) == 2 and args.root == ROOT)
         serve(ROOT)
         return
+    if args.action == "relay-revoke":
+        from egress_host.authority import authorization_lock, revoke
+        require(sys.argv[1:] == ["relay-revoke", "--confirm"], "AUTH_SCOPE")
+        with authorization_lock(ROOT):
+            revoke(ROOT)
+        print('{"revoked":true}')
+        return
     reg = Registry(args.root)
     require(reg.fixture == bool(args.fixture))
     require(reg.fixture or (args.root == ROOT and os.geteuid() == 0), "AUTH_SCOPE")
@@ -63,7 +70,7 @@ def main():
                     from egress_host.provision import provision
                     provision(reg)
                 value = {"enrolled": True}
-            elif args.action in ("export-grants", "export-dev-grants", "dev-key", "relay-enable", "relay-revoke"):
+            elif args.action in ("export-grants", "export-dev-grants", "dev-key", "relay-enable"):
                 from egress_host.provision import administer
                 value = administer(reg, args.action)
             else:

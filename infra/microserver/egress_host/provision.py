@@ -3,7 +3,7 @@ import os
 import secrets
 import sys
 
-from .authority import FIXED, dedicated_key, enable, public_key, revoke
+from .authority import FIXED, dedicated_key, enable, public_key, authorization_lock
 from .common import (HEX, VERSION, decode, fields, index, integer, load,
                      ref, require, text, write)
 from .registry import pick
@@ -97,10 +97,6 @@ def administer(reg, action):
             require(reg.host == "host-space")
             return export_dev(reg.root)
         return grants(reg)
-    if action == "relay-revoke":
-        require(reg.host == "host-space")
-        revoke(reg.root)
-        return {"revoked": True}
     data = decode(sys.stdin.buffer.read(65537), 65536)
     if action == "dev-key":
         fields(data, "publicKey fingerprint")
@@ -114,6 +110,7 @@ def administer(reg, action):
     require({g["keyHex"] for g in config["grants"].values()}.isdisjoint(
         g["keyHex"] for g in grants(reg)["grants"]))
     key = public_key(data["devKey"])
-    write(reg.root / "dev-scopes.json", dev_public(data["registry"]), create=True)
-    enable(reg.root, key, config)
+    with authorization_lock(reg.root):
+        write(reg.root / "dev-scopes.json", dev_public(data["registry"]), create=True)
+        enable(reg.root, key, config)
     return {"enabled": True}

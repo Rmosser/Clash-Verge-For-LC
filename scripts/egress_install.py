@@ -28,7 +28,7 @@ NoNewPrivileges=yes
     "lzc-egress.timer": b"""[Unit]
 Description=One local application egress pass each minute
 [Timer]
-OnStartupSec=30
+OnActiveSec=30
 OnUnitInactiveSec=60
 AccuracySec=5
 [Install]
@@ -154,29 +154,96 @@ def swap(root, source, backup):
     return desired
 
 
+def unit_view(command, name):
+    keys = ["LoadState", "FragmentPath", "DropInPaths", "ActiveState", "UnitFileState"]
+    reply = subprocess.check_output(command + ["show", name, "--all", "-p", ",".join(keys)],
+                                    timeout=8, text=True)
+    out = dict(line.split("=", 1) for line in reply.splitlines())
+    check(set(out) == set(keys))
+    return out
+
+
+def validate_units(command, system, stored=None, linked=False):
+    """No shadowed definitions or activation from another unit path or user."""
+    paths = subprocess.check_output(command + ["show", "--property=UnitPath", "--value"],
+                                    timeout=8, text=True).split()
+    check(0 < len(paths) <= 128 and str(system) in paths)
+    link = system / "timers.target.wants" / "lzc-egress.timer"
+    if linked:
+        check(link.is_symlink() and link.resolve(strict=True) == system / link.name
+              and link.lstat().st_ino == stored["link"])
+    for raw in paths:
+        base = Path(raw)
+        check(base.is_absolute())
+        if not os.path.lexists(base):
+            continue
+        for name in UNITS:
+            if base != system or not stored:
+                check(not os.path.lexists(base / name))
+            check(not os.path.lexists(base / (name + ".d")))
+        for path in base.iterdir():
+            if path.name.endswith((".wants", ".requires", ".upholds")):
+                for name in UNITS:
+                    dependency = path / name
+                    if not linked or dependency != link:
+                        check(not os.path.lexists(dependency))
+            elif path.is_symlink():
+                check(Path(os.readlink(path)).name not in UNITS)
+    for name, raw in UNITS.items():
+        info = unit_view(command, name)
+        check(not info["DropInPaths"])
+        if stored is None:
+            check(info["LoadState"] == "not-found" and not info["FragmentPath"]
+                  and info["ActiveState"] == "inactive" and not info["UnitFileState"])
+        else:
+            path = checked(system / name, False)
+            check(path.read_bytes() == raw and path.lstat().st_ino == stored[name])
+            check(info["LoadState"] == "loaded" and info["FragmentPath"] == str(path))
+            if name == link.name:
+                check(info["UnitFileState"] == ("enabled" if linked else "disabled"))
+            else:
+                check(info["UnitFileState"] == "static")
+            if not linked:
+                check(info["ActiveState"] in ("inactive", "failed"))
+
+
 def schedule(on, root, system):
     command = ["/usr/bin/systemctl", "--user"]
-    # User account only. Do not replace preexisting units or service drop-ins.
     checked(system)
     marker = root / "schedule.json"
-    for name in UNITS:
-        check(not os.path.lexists(system / (name + ".d")))
+    timer = "lzc-egress.timer"
+    link = system / "timers.target.wants" / timer
     if on:
-        check(not any(os.path.lexists(system / name) for name in UNITS))
         check(not os.path.lexists(marker))
+        validate_units(command, system)
         for name, raw in UNITS.items():
             stamped(system / name, raw)
-        stamped(marker, json.dumps({n: (system / n).lstat().st_ino for n in UNITS}).encode())
+        stored = {n: (system / n).lstat().st_ino for n in UNITS}
+        # Before this check there is no enable link and no start request.
         subprocess.run(command + ["daemon-reload"], check=True)
-        subprocess.run(command + ["enable", "--now", "lzc-egress.timer"], check=True)
+        validate_units(command, system, stored)
+        if not os.path.lexists(link.parent):
+            link.parent.mkdir(mode=0o755)
+            sync(system)
+        checked(link.parent)
+        link.symlink_to(system / timer)
+        sync(link.parent)
+        stored["link"] = link.lstat().st_ino
+        stamped(marker, json.dumps(stored).encode())
+        subprocess.run(command + ["daemon-reload"], check=True)
+        validate_units(command, system, stored, True)
+        subprocess.run(command + ["start", timer], check=True)
     else:
         stored = json.loads(checked(marker, False).read_bytes())
-        for name, raw in UNITS.items():
-            check(checked(system / name, False).read_bytes() == raw and
-                  (system / name).lstat().st_ino == stored[name])
-        subprocess.run(command + ["disable", "--now", "lzc-egress.timer"], check=True)
-        check(subprocess.check_output(command + ["show", "lzc-egress.service",
-              "-p", "ActiveState", "--value"]).strip() in (b"inactive", b"failed"))
+        checked(link.parent)
+        validate_units(command, system, stored, True)
+        subprocess.run(command + ["stop", timer], check=True)
+        validate_units(command, system, stored, True)
+        for name in UNITS:
+            check(unit_view(command, name)["ActiveState"] in ("inactive", "failed"))
+        # Avoid systemctl disable: it would also remove unrelated aliases.
+        link.unlink()
+        sync(link.parent)
         for name in UNITS:
             (system / name).unlink()
         sync(system)
@@ -221,6 +288,7 @@ def main():
             if args.action == "schedule-on":
                 return schedule(True, root, root.parent / "systemd/user")
             check(not os.path.lexists(root / "schedule.json"))
+            state.require_quiescent()
             if args.action == "retire":
                 check(not next(state.rows("mount"), None) and not os.path.lexists(root / "relay.json")
                       and not state.db.execute("SELECT 1 FROM queue LIMIT 1").fetchone())
