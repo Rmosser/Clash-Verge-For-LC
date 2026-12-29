@@ -76,7 +76,8 @@ def network_check(config):
     tokens = set()
     for key, grant in config["grants"].items():
         ref(key)
-        fields(grant, "scope keyHex")
+        fields(grant, "scope keyHex", "registrationOnly" if grant["scope"] == "owner" else "")
+        require(type(grant.get("registrationOnly", False)) is bool)
         require(grant["scope"] in set(OPS.values()))
         raw = text(grant["keyHex"], HEX)
         require(raw not in tokens)

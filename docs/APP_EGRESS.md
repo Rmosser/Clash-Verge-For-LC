@@ -28,7 +28,15 @@ python3 -I -B infra/microserver/egress-host.py --root "$R" discover --fixture "$
 3. 所有远程写入均由发布负责人在放行后通过 `bash scripts/egress_remote.sh --confirm "$HOST" "$OP"` 及该操作的指定参数执行。install 接收上步新目录中的 registry.json，独占新安装，enroll 在主机本地生成独立凭据、SQLite 和基线文件。verify 复核代码，status 核对未交付及阻塞数，discover 仅读回本地库存。未启用任何定时器。
 4. 专用身份仅在 Dev 用 dev-key 生成。标准输入仅接受 Space 的 publicKey 和仓库固定 fingerprint，私钥留在 Dev。Space 在核对 OpenSSH 生效策略后经 relay-enable 读取 peer、address、devKey 和 registry。后者由 Dev 的 export-grants 经私有内存管道供给。仅追加一个限定来源、固定命令、禁终端与转发的受限公钥。单会话、单帧、固定内部路由、双向校验签名。两台主机都不增加监听。Space 由管理员在本机用 export-grants 和 export-dev-grants 管道直送 SubHub 私有登记入口。不得打印、重定向至日志或交给业务容器保存。
 5. 针对每个有文件的安装用 plan 核对，再用 mount 写入单安装覆盖。两者都需要安装引用参数。由应用负责人部署并回读运行版本、挂载、代理和保护。配置只读挂入 `/run/net003`，独立事件目录可写挂入其下的 spool。检查六项独立部署锚和路径别名。DiscordMemo 仅回读原部署变量，Dev 未登记的用途保持原样。LC BackUp 需维持原有宿主网络和原生设置。课代表保留原媒体代理和固定身份守卫，额外候选只可经独立审批使用。
-6. observe 发送库存及证据。维护用途由中心审批后，以 owner 操作传入 `安装引用.服务引用.用途引用` 和精确 releaseRef，限原端点等效接管或恢复。若提示 OWNER_READBACK_REQUIRED，等待对应应用在维护窗口重建或重新加载，用同一维护单再次核验。禁止代替原生所有者改设置。完成双机回读后才允许 schedule-on 启用用户级一次性服务和分钟定时器。自动轮询只可处理已授权 L3 绑定及恢复。
+6. observe 发送库存及证据。维护用途由中心审批后，以 owner 操作传入 `安装引用.服务引用.用途引用` 和精确 releaseRef，限原端点等效接管或恢复。若提示 OWNER_READBACK_REQUIRED，等待对应应用在维护窗口确认等值修订，用同一维护单再次核验。禁止代替原生所有者改设置。完成双机回读后才允许 schedule-on 启用用户级一次性服务和分钟定时器。自动轮询只可处理已授权 L3 绑定及恢复。
+
+### 只登记授权
+
+新签发的六个维护用途凭据包含独立的 registrationOnly 布尔权限，这六个用途缺少权限会直接拒绝，不能退回旧凭据。两端和中继都在 maintenance 与 attest 的双向 HMAC 中使用 owner-registration 域，其他用途的旧凭据继续使用 owner 域。等值登记只允许翻转本地主机台账的托管状态并将修订严格加一。主机、安装、用途、现有端点与所有约束都必须相同。禁止用此权限换线、变更原生设置、重建或重启服务。平台壳、未归属实例以及共享端点的不完全信息仍应如实展示。
+
+- DiscordMemo 两项和 SubHub 的订阅用途仅记主机部署账本，核对现有部署环境，不能宣称应用已读新修订。
+- StackMemo、Substack2Notion 和 LC BackUp 同步递增只读文件修订。先由原负责人确认相关工作排空，再由运行实例接受等值修订并持久化。主机独立读回原生设置与检查点。确认前仅保留未决事务。审批与读回之间的本机环境、挂载、进程或同安装实例发生变化时停止，保留人工修改，不自动重启。
+- 如需回退托管状态，须发起关联原单的恢复审批，修订再次加一。原生设置仍由原维护者独占。中心不可用时应用继续遵循有效的本机文件与守卫。
 
 ## 异常与恢复
 

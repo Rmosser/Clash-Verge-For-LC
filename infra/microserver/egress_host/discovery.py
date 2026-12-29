@@ -238,7 +238,16 @@ def engine(reg, facts, base, manifest, packages_by_id, binary, call):
                     app["artifactDigest"] == entry["artifactDigest"] and entry["version"] == app["version"]):
                 try:
                     ok, env, checks = validate_runtime(reg, package, service, cid, row, call)
-                    instance.update(trustedMount=ok, environment=env, readback=checks)
+                    # Local only. A registration-only approval cannot span a restart,
+                    # image replacement or change to the owner's native environment.
+                    stable = [pair for pair in row["Config.Env"] or ()
+                              if pair.partition("=")[0] in PROXY_NAMES or
+                              pair.partition("=")[0] in {"NO_PROXY", "no_proxy"} or
+                              pair.startswith("NET003_")]
+                    runtime = digest([ident, row["State.Pid"], row["Image"], row["HostConfig.NetworkMode"],
+                                      sorted(stable), sorted(row["Mounts"], key=lambda entry: entry["Destination"])])
+                    instance.update(trustedMount=ok, environment=env, readback=checks,
+                                    runtimeDigest=runtime)
                     facts["starts"][ident] = row["State.StartedAt"]
                     if ok and app["manifest"]["appRef"] == "assetizer" and service == "worker":
                         facts["guardWorkers"].append(cid)

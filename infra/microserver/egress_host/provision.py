@@ -10,13 +10,26 @@ from .registry import pick
 from .wire import Client
 
 
+REGISTRATION = {
+    ("space-stackmemo", "server", "google.drive"),
+    ("space-substack2notion", "web", "sync.default"),
+    ("space-discordmemo", "server", "media.read"),
+    ("space-discordmemo", "server", "google.drive"),
+    ("space-subhub", "web", "subscription.pull"),
+    ("dev-lcbackup", "agent", "cloud.google"),
+}
+
+
 def owner_names(reg):
     for (install, service, purpose), (item, _) in sorted(reg.slots.items()):
         if item["level"] == "L2":
             name = ref(install + "." + service + "." + purpose)
-            yield name, {"installationRef": install,
-                         "installationGeneration": reg.apps[install]["generation"],
-                         "serviceRef": service, "purposeRef": purpose, "owner": item["owner"]}
+            grant = {"installationRef": install,
+                     "installationGeneration": reg.apps[install]["generation"],
+                     "serviceRef": service, "purposeRef": purpose, "owner": item["owner"]}
+            if (install, service, purpose) in REGISTRATION:
+                grant["registrationOnly"] = True
+            yield name, grant
 
 
 def provision(reg):
@@ -39,7 +52,9 @@ def grants(reg):
         result.append(grant)
     for name, target in owner_names(reg):
         grant = Client(reg, "owner", owner=name).grant
-        require(pick(grant, target) == target)
+        required = set(target) - {"registrationOnly"}
+        require(pick(grant, required) == pick(target, required))
+        require(grant.get("registrationOnly", False) is target.get("registrationOnly", False))
         result.append(grant)
     require(len(set(r["keyHex"] for r in result)) == len(result))
     index(result, "keyRef")
@@ -59,7 +74,12 @@ def dev_registry(data, peer, address):
         scope = grant["scope"]
         required = {"observer": "sources", "executor": "",
                     "owner": "installationRef installationGeneration serviceRef purposeRef owner"}
-        fields(grant, "hostRef generation keyRef keyHex scope " + required[scope])
+        fields(grant, "hostRef generation keyRef keyHex scope " + required[scope],
+               "registrationOnly" if scope == "owner" else "")
+        require(type(grant.get("registrationOnly", False)) is bool)
+        if scope == "owner":
+            slot = (grant["installationRef"], grant["serviceRef"], grant["purposeRef"])
+            require(grant.get("registrationOnly", False) is (slot in REGISTRATION))
         require(grant["hostRef"] == "host-dev")
         generation = integer(grant["generation"])
         if scope == "observer":
@@ -70,6 +90,8 @@ def dev_registry(data, peer, address):
                     and integer(grant["installationGeneration"])
                     and grant["owner"] in ("native", "deployment"))
         grants_only[name] = {"scope": scope, "keyHex": text(grant["keyHex"], HEX)}
+        if grant.get("registrationOnly"):
+            grants_only[name]["registrationOnly"] = True
     return dict(grants=grants_only, peer=peer, address=address,
                 hostRef="host-dev", generation=generation)
 

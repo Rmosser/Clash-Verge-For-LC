@@ -2,7 +2,7 @@
 import time
 
 from .actions import Executor, RELEASE
-from .common import epoch, require, text, utc
+from .common import HEX, digest, epoch, require, text, utc
 from .events import gather
 from .inventory import snapshot
 from .wire import Client
@@ -69,6 +69,7 @@ def dispatch(reg, state, read_facts, args, client_factory=Client):
     scope = "owner" if owner else "executor"
     execution = owner or not args.observe
     client = client_factory(reg, scope, args.owner) if execution else None
+
     def native_check(key, binding):
         install, service, purpose = key
         app = reg.apps[install]
@@ -86,10 +87,20 @@ def dispatch(reg, state, read_facts, args, client_factory=Client):
             return False
         instance = running[0]
         slot = reg.slots[key][1]
-        return (instance.get("readback", {}).get(purpose) is True and
+        verified = (instance.get("readback", {}).get(purpose) is True and
                 (not slot["file"] or instance.get("trustedMount") is True) and
                 all(instance.get("environment", {}).get(var) == binding["endpointRef"]
                     for var in slot["variables"]))
+
+        if not verified or not client.grant.get("registrationOnly"):
+            return verified
+        # Include boot and every service instance in the package. None of
+        # these inputs may change between owner's preflight and readback.
+        if not instance.get("runtimeDigest"):
+            return False
+        local = text(instance["runtimeDigest"], HEX)
+        peers = sorted((row["instanceRef"], row["state"]) for row in matching[0]["instances"])
+        return digest([after["bootRef"], peers, local, app["artifactDigest"]])
 
     machine = Executor(reg, state, fresh, owner_grant=client.grant if owner else None,
                        approved=args.maintenance, owner_verify=native_check)

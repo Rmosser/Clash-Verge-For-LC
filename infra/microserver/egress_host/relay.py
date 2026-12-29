@@ -64,15 +64,16 @@ def forward(frame, config, send=web_exchange):
     require(grant is not None and OPS[op] == grant["scope"] and
             msg["hostRef"] == config["hostRef"] and
             msg["generation"] == integer(config["generation"]), "AUTH_SCOPE")
+    registration = grant.get("registrationOnly", False)
     key = text(grant["keyHex"], HEX)
     unsigned = {k: v for k, v in msg.items() if k != "signature"}
-    require(hmac.compare_digest(msg["signature"], sign(key, op, unsigned, "request")),
+    require(hmac.compare_digest(msg["signature"], sign(key, op, unsigned, "request", registration)),
             "AUTH_SCOPE")
     # Forward only to Hub, where the durable replay check is authoritative.
     reply = envelope(send(op, canonical(msg)), time.time())
     require(all(msg[k] == reply[k] for k in ("keyRef", "hostRef", "generation", "nonce"))
             and hmac.compare_digest(reply["signature"], sign(
-                key, op, {k: v for k, v in reply.items() if k != "signature"}, "response")),
+                key, op, {k: v for k, v in reply.items() if k != "signature"}, "response", registration)),
             "AUTH_SCOPE")
     return reply
 

@@ -192,6 +192,44 @@ class Host(unittest.TestCase):
             self.assertNotEqual(attempt("space", target=out).returncode, 0)
             self.assertEqual(out.tell(), 0)
 
+    def test_registration_only_relay_uses_distinct_domain_both_directions(self):
+        key = "c" * 64
+        data = dict(apiVersion=provision.VERSION, grants=[
+            dict(keyRef="k-a", scope="observer", sources=["app"], keyHex="b" * 64),
+            dict(keyRef="k-b", scope="executor", keyHex="a" * 64),
+            dict(keyRef="k-c", scope="owner", keyHex=key, owner="native",
+                 installationRef="dev-lcbackup", installationGeneration=1, serviceRef="agent",
+                 purposeRef="cloud.google")])
+        for grant in data["grants"]:
+            grant.update(hostRef="host-dev", generation=1)
+        with self.assertRaises(Rejected):
+            provision.dev_registry(data, "10.10.3.5", "10.10.3.4")
+        data["grants"][2]["registrationOnly"] = True
+        cfg = provision.dev_registry(data, "10.10.3.5", "10.10.3.4")
+        with self.assertRaises(Rejected):
+            sign(key, "poll", {}, "request", True)
+        m = dict(apiVersion=provision.VERSION, keyRef="k-c", hostRef="host-dev",
+                 generation=1, nonce="a" * 32, issuedAt=utc(), payload={})
+        for op in ("attest", "maintenance"):
+            for send, receive in ((True, True), (False, True), (True, False), (False, False)):
+                msg = dict(m, signature=sign(key, op, m, "request", send))
+                reply = dict(m, signature=sign(key, op, m, "response", receive))
+                frame = dict(op=op, body=msg)
+                if send and receive:
+                    self.assertEqual(forward(frame, cfg, lambda *_: reply), reply)
+                else:
+                    with self.assertRaises(Rejected):
+                        forward(frame, cfg, lambda *_: reply)
+
+    def test_registration_only_missing_local_permission_is_not_maintenance(self):
+        with patch.object(provision, "REGISTRATION", {MEMO}):
+            with self.assertRaises(Rejected):
+                Client(self.reg, "owner", "memo")
+            req, engine = self.registration_only(lambda k, b: digest("same"))
+            engine.grant.pop("registrationOnly")
+            self.assertEqual(engine.execute(req)["phase"], "blocked")
+        self.assertFalse(self.state.current(MEMO)["managed"])
+
     def test_dev_grants_only_for_active_relay(self):
         common = dict(hostRef="host-dev", generation=1)
         data = dict(apiVersion=provision.VERSION, grants=[
@@ -369,6 +407,67 @@ class Host(unittest.TestCase):
         confirmed = True
         self.assertEqual(engine.recover()["phase"], "verified")
         self.assertEqual(self.state.current(MEMO)["binding"]["bindingRevision"], 8)
+
+    def registration_only(self, check):
+        class RealReader:
+            fixture = False
+
+            def __getattr__(_, key):
+                return getattr(self.reg, key)
+
+        owner = dict(load(self.root / "owner-memo.json"), registrationOnly=True)
+        req = self.command("shared-rules", "maintain", MEMO)
+        req.update(previousManaged=False, targetManaged=True, restoreRef=None, owner="deployment")
+        engine = Executor(RealReader(), self.state, self.view, owner_grant=owner,
+                          approved=req["releaseRef"], owner_verify=check)
+        return req, engine
+
+    def test_registration_only_cannot_span_process_change(self):
+        req, engine = self.registration_only(lambda k, b: digest(b["bindingRevision"]))
+        with patch.object(provision, "REGISTRATION", {MEMO}):
+            self.assertEqual(engine.execute(req)["phase"], "recovery-required")
+        self.assertFalse(self.state.current(MEMO)["managed"])
+        self.assertIsNotNone(self.state.get("blocked", "/".join(MEMO)))
+
+    def test_registration_only_same_environment_and_instance(self):
+        calls = []
+
+        def owner_check(k, b):
+            calls.append(b["bindingRevision"])
+            return digest("same verified configuration and process")
+
+        req, engine = self.registration_only(owner_check)
+        with patch.object(provision, "REGISTRATION", {MEMO}):
+            self.assertEqual(engine.execute(req)["phase"], "verified")
+        self.assertEqual(calls, [7, 8])
+        self.assertTrue(self.state.current(MEMO)["managed"])
+
+    def test_registration_only_never_overwrites_drift_during_unknown_result(self):
+        acknowledged = False
+
+        def owner_check(k, b):
+            return (digest("same") if b["bindingRevision"] == 7 or acknowledged else False)
+
+        req, engine = self.registration_only(owner_check)
+        with patch.object(provision, "REGISTRATION", {MEMO}):
+            with self.assertRaisesRegex(Rejected, "OWNER_READBACK_REQUIRED"):
+                engine.execute(req)
+            path = self.reg.location(MEMO)
+            write(path, dict(load(path), bindingRevision=99), 0o444)
+            acknowledged = True
+            self.assertEqual(engine.recover()["phase"], "recovery-required")
+            self.assertEqual(load(path)["bindingRevision"], 99)
+            self.assertFalse(self.state.current(MEMO)["managed"])
+
+    def test_registration_only_local_allowlist_and_preflight_required(self):
+        req, engine = self.registration_only(lambda k, b: digest("same"))
+        self.assertEqual(engine.execute(req)["phase"], "blocked")
+        self.clear(engine.stream)
+        req, engine = self.registration_only(lambda k, b: False)
+        with patch.object(provision, "REGISTRATION", {MEMO}):
+            self.assertEqual(engine.execute(req)["phase"], "blocked")
+        self.assertFalse(self.state.current(MEMO)["managed"])
+        self.assertEqual(load(self.reg.location(MEMO))["bindingRevision"], 7)
 
     def test_native_readback_and_mount_alias(self):
         app = self.reg.apps["app-memo"]

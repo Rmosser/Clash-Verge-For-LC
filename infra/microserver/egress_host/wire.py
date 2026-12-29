@@ -15,8 +15,11 @@ OPS = {"snapshot": "observer", "heartbeat": "observer", "evidence": "observer",
        "poll": "executor", "receipt": "executor", "maintenance": "owner", "attest": "owner"}
 
 
-def sign(key, op, body, direction):
-    prefix = f"{VERSION}\n{direction}\n{OPS[op]}\n{op}\n".encode()
+def sign(key, op, body, direction, registration_only=False):
+    require(type(registration_only) is bool and (not registration_only or OPS[op] == "owner"),
+            "AUTH_SCOPE")
+    domain = "owner-registration" if registration_only else OPS[op]
+    prefix = f"{VERSION}\n{direction}\n{domain}\n{op}\n".encode()
     return hmac.new(bytes.fromhex(key), prefix + canonical(body), hashlib.sha256).hexdigest()
 
 
@@ -93,9 +96,15 @@ class Client:
         key = load(reg.root / (filename + ".json"), 4096, private=True)
         extra = "installationRef installationGeneration serviceRef purposeRef owner"
         fields(key, "scope keyRef keyHex hostRef generation" +
-               (" " + extra if scope == "owner" else ""))
+               (" " + extra if scope == "owner" else ""), "registrationOnly" if scope == "owner" else "")
+        require(type(key.get("registrationOnly", False)) is bool)
         require(key["scope"] == scope and key["hostRef"] == reg.host
                 and integer(key["generation"]) == reg.generation, "AUTH_SCOPE")
+        self.registration_only = key.get("registrationOnly", False)
+        if scope == "owner":
+            from .provision import REGISTRATION
+            slot = (key["installationRef"], key["serviceRef"], key["purposeRef"])
+            require(self.registration_only == (slot in REGISTRATION), "AUTH_SCOPE")
         self.grant = key
         self.key = text(key["keyHex"], HEX)
         self.identity = {"apiVersion": VERSION, "keyRef": ref(key["keyRef"]),
@@ -105,11 +114,11 @@ class Client:
         require(OPS.get(op) == self.scope, "AUTH_SCOPE")
         identity = dict(self.identity, nonce=secrets.token_hex(16))
         request = dict(identity, issuedAt=utc(), payload=payload)
-        request["signature"] = sign(self.key, op, request, "request")
+        request["signature"] = sign(self.key, op, request, "request", self.registration_only)
         response = envelope(self.send(self.reg, op, request), time.time())
         signature = response.pop("signature")
         require(all(response[k] == value for k, value in identity.items()) and
-                hmac.compare_digest(signature, sign(self.key, op, response, "response")),
+                hmac.compare_digest(signature, sign(self.key, op, response, "response", self.registration_only)),
                 "AUTH_SCOPE")
         value = response["payload"]
         if op in {"poll", "maintenance"}:

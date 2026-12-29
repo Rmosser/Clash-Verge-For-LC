@@ -116,6 +116,8 @@ class Executor:
         require(command["previousDigest"] == digest(before) and before["validUntil"] is None,
                 "STALE_REVISION")
         if self.grant:
+            from .provision import REGISTRATION
+            require(self.grant.get("registrationOnly", False) is (key in REGISTRATION), "AUTH_SCOPE")
             require(command["action"] == "maintain" and purpose["level"] == "L2" and
                     target(self.grant) == key and self.grant["installationGeneration"] == before["generation"]
                     and self.grant["owner"] == command["owner"] == purpose["owner"]
@@ -163,7 +165,16 @@ class Executor:
         else:
             safe_endpoint(live, before["endpointRef"], "guardRef" in purpose)
         safe_endpoint(live, binding["endpointRef"], "guardRef" in purpose)
+        runtime = None
+        if self.grant and self.grant.get("registrationOnly"):
+            require(managed != saved["managed"] and
+                    dict(before, bindingRevision=binding["bindingRevision"]) == binding
+                    and not self.reg.fixture and self.owner_verify is not None, "AUTH_SCOPE")
+            require(not any(next(self.state.rows(kind), None)
+                            for kind in ("intent", "prepared", "fence")), "RECOVERY_REQUIRED")
+            runtime = text(self.owner_verify(key, before), HEX)
         return {"releaseRef": command["releaseRef"], "commandDigest": digest(command),
+                "registrationRuntime": runtime,
                 "before": before, "after": binding, "previousManaged": saved["managed"],
                 "managed": managed, "stream": self.stream, "expiresAt": command["expiresAt"],
                 "stamp": stamp(self.reg, key), "restoring": False}
@@ -174,10 +185,14 @@ class Executor:
         require(self.approved == tx["releaseRef"] and target(self.grant) == key and
                 self.grant["installationGeneration"] == tx["after"]["generation"], "AUTH_SCOPE")
         # A polling attempt must not unlock the target if only a file has changed.
-        if not self.owner_verify(key, tx["after"]):
+        runtime = tx.get("registrationRuntime")
+        if bool(runtime) != self.grant.get("registrationOnly", False):
+            return False
+        verified = self.owner_verify(key, tx["after"])
+        if not verified:
             require(epoch(tx["expiresAt"]) <= self.clock(), "OWNER_READBACK_REQUIRED")
             return False
-        return True
+        return not runtime or verified == runtime
 
     def _finish(self, tx, started):
         before, after = tx["before"], tx["after"]
