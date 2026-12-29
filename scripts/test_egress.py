@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import egress_bundle
 import egress_fixture
 import egress_install
 from egress_host import authority, listeners, mounts, native, provision
@@ -581,6 +582,68 @@ class Host(unittest.TestCase):
             egress_install.swap(root, root / "retained", root / "new")
         self.assertEqual(prior, egress_install.verify(root / "bin"))
         self.assertEqual((root / "registry.json").read_bytes(), config.read_bytes())
+
+    def test_official_zip_and_tar_share_installation_stamp(self):
+        import hashlib
+        import io
+        import tarfile
+        import zipfile
+        from egress_host.discovery import package_identity
+        spec = b"package: cloud.lazycat.subhub\nversion: 2.1.0\n"
+        expected = self.folder / "pkg"
+        expected.mkdir()
+        write(expected / "manifest.yml", spec)
+        manifest = package_identity(expected)
+        members = {"content.tar": b"not a tar stream", "icon.png": b"x",
+                   "deploy_params.yml": b"not metadata", "manifest.yml": spec}
+        path = self.folder / "test.lpk"
+
+        class NonSeekable(io.BytesIO):
+            def seek(self, *args):
+                raise io.UnsupportedOperation
+
+        for compression in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED):
+            stream = NonSeekable()
+            with zipfile.ZipFile(stream, "w", compression) as archive:
+                for name, data in members.items():
+                    archive.writestr(name, data)
+            write(path, stream.getvalue())
+            self.assertEqual(egress_bundle.metadata(path, hashlib.sha256(read(path)).hexdigest(), "subhub"),
+                             manifest)
+            with self.assertRaises(Rejected):
+                egress_bundle.metadata(path, "d" * 64, "subhub")
+            with self.assertRaises(Rejected):
+                egress_bundle.metadata(path, hashlib.sha256(read(path)).hexdigest(), "assetizer")
+        with tarfile.open(path, "w") as archive:
+            for name, data in members.items():
+                item = tarfile.TarInfo("./" + name)
+                item.size = len(data)
+                archive.addfile(item, io.BytesIO(data))
+        self.assertEqual(egress_bundle.metadata(path, hashlib.sha256(read(path)).hexdigest(), "subhub"), manifest)
+
+    def test_zip_rejects_links_aliases_traversal_and_oversized_metadata(self):
+        import hashlib
+        import stat
+        import zipfile
+        path = self.folder / "bad.lpk"
+        spec = b"package: cloud.lazycat.subhub\nversion: 2.1.0\n"
+        link = zipfile.ZipInfo("unrelated")
+        link.external_attr = (stat.S_IFLNK | 0o700) << 16
+        for name, raw in [(link, b"manifest.yml"), ("../file", b"x"), ("/root", b"x"),
+                          ("./manifest.yml", spec), ("Manifest.yml", spec),
+                          ("images.lock", b"x" * (egress_bundle.MAX_META + 1)),
+                          ("compose.override.yml", b"services: {}")]:
+            with self.subTest(member=str(name)):
+                with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr("manifest.yml", spec)
+                    archive.writestr(name, raw)
+                with self.assertRaises(Rejected):
+                    egress_bundle.metadata(path, hashlib.sha256(read(path)).hexdigest(), "subhub")
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("manifest.yml", spec)
+            archive.comment = b"trailing data"
+        with self.assertRaises(Rejected):
+            egress_bundle.metadata(path, hashlib.sha256(read(path)).hexdigest(), "subhub")
 
     def test_installer_archive_rejects_unexpected_code(self):
         import io

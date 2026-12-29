@@ -7,6 +7,9 @@ from pathlib import Path
 import re
 import sys
 import tarfile
+import stat
+import struct
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "infra" / "microserver"))
 from egress_host.common import HEX, VERSION, digest, directory, fields, integer, load, read, require, text, write
@@ -23,23 +26,92 @@ ACTIVE = {"space": {"assetizer", "subhub", "discordmemo", "stackmemo", "substack
 WEB = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
 
 
+META = {"manifest.yml", "package.yml", "images.lock", "compose.override.yml"}
+MAX_META = 1024 * 1024
+MAX_LPK = 4 * 1024**3
+
+
+def member(name, folder, seen):
+    name = name.removeprefix("./")
+    if folder:
+        name = name.removesuffix("/")
+    require(0 < len(name) <= 1024 and not re.search(r"[\\:\x00-\x1f]", name)
+            and all(part not in {"", ".", ".."} for part in name.split("/")))
+    key = name.casefold()
+    require(key not in seen and (key not in META or (name == key and not folder)))
+    seen.add(key)
+    return name
+
+
+def zip_metadata(stream, length):
+    # Bound the central directory before ZipFile allocates entries. Official
+    # LPKs have one disk, no comment or ZIP64 directory, and may use bit 3.
+    require(length >= 22)
+    stream.seek(-22, os.SEEK_END)
+    sig, disk, start, count, total, size, offset, comment = struct.unpack("<4s4H2LH", stream.read(22))
+    require(sig == b"PK\x05\x06" and disk == start == comment == 0 and 1 <= count == total <= 4096
+            and size <= 4 * MAX_META and offset + size + 22 == length)
+    seen, blobs = set(), {}
+    expanded = 0
+    with zipfile.ZipFile(stream, "r") as archive:
+        require(len(archive.infolist()) == count and archive.start_dir == offset)
+        for item in archive.infolist():
+            require(item.orig_filename == item.filename and item.flag_bits & ~0x80e == 0
+                    and item.compress_type in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
+            folder = item.is_dir()
+            kind = stat.S_IFMT(item.external_attr >> 16)
+            require(kind in (0, stat.S_IFDIR if folder else stat.S_IFREG))
+            name = member(item.filename, folder, seen)
+            expanded += item.file_size
+            require(expanded <= MAX_LPK and 0 <= item.header_offset < offset)
+            # Opening every member also checks central/local header names. Never
+            # inflate payload archives, encrypted records or deployment settings.
+            with archive.open(item) as part:
+                if name in META:
+                    require(item.file_size <= MAX_META and item.compress_size <= MAX_META + 4096)
+                    blobs[name] = part.read(MAX_META + 1)
+                    require(len(blobs[name]) == item.file_size)
+    return blobs
+
+
+def tar_metadata(stream):
+    seen, blobs = set(), {}
+    expanded = 0
+    with tarfile.open(fileobj=stream, mode="r:*") as archive:
+        for n, item in enumerate(archive):
+            require(n < 65536 and (item.isdir() or item.isreg()))
+            name = member(item.name, item.isdir(), seen)
+            expanded += item.size
+            require(0 <= item.size and expanded <= MAX_LPK)
+            if name in META:
+                require(item.size <= MAX_META)
+                with archive.extractfile(item) as part:
+                    blobs[name] = part.read(MAX_META + 1)
+                    require(len(blobs[name]) == item.size)
+    return blobs
+
+
 def metadata(path, expected, alias):
-    """Read only bounded metadata out of the approved archive, never extract links or executable files."""
+    """Validate one approved package without extracting its contents."""
     checksum = hashlib.sha256()
-    blobs = {}
+    initial = path.lstat()
+    require(stat.S_ISREG(initial.st_mode) and 0 < initial.st_size <= MAX_LPK)
     with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1048576), b""):
+        require(os.path.samestat(initial, os.fstat(stream.fileno())))
+        for block in iter(lambda: stream.read(MAX_META), b""):
             checksum.update(block)
         require(checksum.hexdigest() == text(expected, HEX))
         stream.seek(0)
-        with tarfile.open(fileobj=stream, mode="r:*") as archive:
-            for n, item in enumerate(archive):
-                require(n < 65536)
-                name = item.name.removeprefix("./")
-                if name not in {"manifest.yml", "package.yml", "images.lock", "compose.override.yml"}:
-                    continue
-                require(item.isfile() and item.size <= 1048576 and name not in blobs)
-                blobs[name] = archive.extractfile(item).read()
+        prefix = stream.read(4)
+        stream.seek(0)
+        if prefix.startswith(b"PK"):
+            require(prefix == b"PK\x03\x04")
+            blobs = zip_metadata(stream, initial.st_size)
+        else:
+            blobs = tar_metadata(stream)
+        current = path.lstat()
+        require(os.path.samestat(initial, current) and initial.st_ctime_ns == current.st_ctime_ns
+                and initial.st_size == current.st_size)
     require(blobs.get("compose.override.yml", b"") == BASES.get(alias, (b"", {}))[0])
     require("manifest.yml" in blobs)
     versions, packages = set(), set()
