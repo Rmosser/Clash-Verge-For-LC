@@ -14,11 +14,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import egress_bundle
 import egress_fixture
 import egress_install
-from egress_host import authority, listeners, mounts, native, provision
+from egress_host import authority, listeners, mounts, native, observations, provision
 from egress_host.actions import Executor
 from egress_host.agent import observe
 from egress_host.common import (MAX, Rejected, canonical, decode, digest, load, read, utc, write)
-from egress_host.discovery import deployments, package_matches, mounts as trusted
+from egress_host.discovery import deployments, package_matches, services, mounts as trusted
 from egress_host.events import gather
 from egress_host.inventory import snapshot, exit_proof
 from egress_host.journal import Journal, exclusive
@@ -60,6 +60,109 @@ class Host(unittest.TestCase):
 
     def clear(self, stream="receipt"):
         self.state.ack(self.state.first(stream)[0])
+
+    def extended(self):
+        self.reg.inventory_facts = True
+        for row in self.facts["installations"]:
+            row.update(packagePresent=True, deploymentStatus=[
+                observations.deployment(self.reg.host, row["package"], "RUNNING")])
+            row["instances"][0].update(kind="docker-lzc", rawState="running", startedAt=utc(self.now))
+
+    def test_inventory_extension_legacy_omit(self):
+        old = self.view()
+        self.extended()
+        new = self.view()
+        self.assertNotEqual(old["inventoryDigest"], new["inventoryDigest"])
+        self.assertEqual(old["capabilityDigest"], new["capabilityDigest"])
+        for row in new["installations"]:
+            self.assertEqual(row["inventory"]["containerCount"], 1)
+            self.assertEqual(row["purposes"][0]["binding"]["bindingRevision"], 7)
+        self.reg.inventory_facts = False
+        self.assertEqual(old, self.view())
+        config = load(self.root / "registry.json")
+        write(self.root / "registry.json", dict(config, inventoryFacts=1))
+        with self.assertRaises(Rejected):
+            Registry(self.root)
+
+    def test_inventory_source_loss_and_paused_are_not_business(self):
+        self.extended()
+        app = self.facts["installations"][0]
+        row = app["instances"][0]
+        for kind in ("platform-shell", "host-unit"):
+            row["kind"] = kind
+            view = self.view()["installations"][0]
+            self.assertEqual(view["inventory"]["containerCount"], 0)
+            self.assertIsNone(view["purposes"][0]["binding"])
+        row["kind"] = "docker-lzc"
+        for status in (None, "STOPPED", "PAUSED", "UNKNOWN", "STARTING"):
+            app["deploymentStatus"][0]["rawStatus"] = status
+            self.assertIsNone(self.view()["installations"][0]["purposes"][0]["binding"])
+        app["deploymentStatus"][0]["rawStatus"] = "RUNNING"
+        self.facts["sources"]["docker"] = "failed"
+        self.assertIsNone(self.view()["installations"][0]["inventory"]["containerCount"])
+        self.assertIsNone(self.view()["installations"][0]["purposes"][0]["binding"])
+        self.facts["sources"]["docker"] = "ok"
+        self.facts["sources"]["packages"] = "failed"
+        view = self.view()["installations"][0]
+        self.assertIsNone(view["inventory"]["packagePresent"])
+        self.assertIsNone(view["purposes"][0]["binding"])
+
+    def test_inventory_multiple_deployments_and_status_whitelist(self):
+        statuses = observations.status_rows("ID STATE\na \033[32mRUNNING\033[0m\nb PAUSED\nc private")
+        self.assertEqual(statuses, {"a": "RUNNING", "b": "PAUSED", "c": None})
+        self.extended()
+        app = self.facts["installations"][0]
+        app.update(deployments=3, deploymentStatus=[
+            observations.deployment("host-a", k, v) for k, v in statuses.items()])
+        view = self.view()["installations"][0]
+        self.assertEqual(len(view["inventory"]["deployments"]), 3)
+        self.assertIsNone(view["purposes"][0]["binding"])
+        self.assertNotIn("private", str(view))
+        app["deploymentStatus"].append(app["deploymentStatus"][0])
+        with self.assertRaises(Rejected):
+            self.view()
+        with self.assertRaises(Rejected):
+            observations.status_rows("ID STATE\na RUNNING\na STOPPED")
+
+    def test_inventory_timestamp_and_minimal_fields(self):
+        raw = {"State.StartedAt": "2026-12-01T08:20:30.123456789+08:00",
+               "State.FinishedAt": "0001-01-01T00:00:00Z", "State.Status": "private"}
+        self.assertEqual(observations.container(raw, "docker"), dict(
+            startedAt="2026-12-01T00:20:30Z", rawState="unknown", kind="docker"))
+        self.extended()
+        row = self.facts["installations"][0]["instances"][0]
+        row.update(startedAt=utc(self.now + 61), secret="private")
+        view = self.view()["installations"][0]["instances"][0]
+        self.assertNotIn("startedAt", view)
+        self.assertNotIn("secret", view)
+        del row["kind"]
+        with self.assertRaises(Rejected):
+            self.view()
+
+    def test_inventory_dormant_compose_and_host_unit_hints(self):
+        self.assertTrue(observations.proxy_hint(b'  - "http_proxy=http://private"'))
+        self.assertTrue(observations.proxy_hint(b"  HTTPS_PROXY: http://private"))
+        self.assertFalse(observations.proxy_hint(b"# HTTPS_PROXY=foo\nOTHER_HTTP_PROXY: x\nHTTP_PROXY: # y"))
+        self.extended()
+        monitor = observations.MONITOR
+        self.reg.catalog[monitor] = dict(appRef="rainiermonitor", boundary="measurement",
+                                         units=sorted(observations.MONITOR_UNITS))
+        stale = dict(package=monitor, packagePresent=False, instances=[], dormant=True, composeProxy=True)
+        self.facts["installations"].append(stale)
+        self.facts.update(local={}, unowned=[])
+        monitored = lambda: next(r for r in self.view()["installations"] if r["appRef"] == "rainiermonitor")
+        self.assertEqual(monitored()["inventory"]["history"], "compose")
+        stale["composeProxy"] = False
+        self.assertEqual(monitored()["inventory"]["history"], "deployed")
+        stale.update(composeProxy=True, packagePresent=True)
+        services(self.facts, lambda *args: "rainier-monitor-api.service loaded active running opaque", self.reg)
+        view = monitored()
+        self.assertEqual(view["inventory"]["history"], "none")
+        self.assertEqual(view["inventory"]["containerCount"], 0)
+        self.assertEqual(len(view["inventory"]["hostUnits"]), 1)
+        self.assertEqual(view["instances"], [])
+        self.assertEqual(self.facts["unowned"][0]["kind"], "host-unit")
+        self.assertNotIn("opaque", str(view))
 
     def test_c01_deploy_db_not_package_suffix(self):
         base = self.folder / "deploy.db" / "00"

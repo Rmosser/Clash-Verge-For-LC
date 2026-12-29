@@ -8,10 +8,11 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "infra" / "microserver"))
 from egress_host.common import SOURCES, VERSION, digest, integer, ref, write
 from egress_host.journal import Journal
+from egress_host.observations import deployment
 from egress_host.registry import Registry
 
 
-def create(root, label="a", count=2, revision=1, port=18443):
+def create(root, label="a", count=2, revision=1, port=18443, inventory_facts=False):
     os.umask(0o077)
     ref(label)
     integer(count, 1, 1500)
@@ -70,6 +71,11 @@ def create(root, label="a", count=2, revision=1, port=18443):
             "package": app, "deployments": 1, "version": "1.0.0", "artifactDigest": digest(app),
             "instances": [{"instanceRef": f"{service}-{label}-{n}", "serviceRef": service,
                            "state": "running", "trustedMount": True, "readback": {purpose: True}}]})
+        if inventory_facts:
+            settings["inventoryFacts"] = True
+            row = facts["installations"][-1]
+            row.update(packagePresent=True, deploymentStatus=[deployment(host, app, "RUNNING")])
+            row["instances"][0].update(kind="docker-lzc", rawState="running", startedAt="2025-01-01T00:00:00Z")
     write(root / "registry.json", settings)
     write(root / "facts.json", facts)
     for scope, prefix in (("observer", "key"), ("executor", "exec"), ("owner", "owner")):
@@ -97,5 +103,6 @@ if __name__ == "__main__":
     parser.add_argument("--count", type=int, default=2)
     parser.add_argument("--revision", type=int, default=1)
     parser.add_argument("--port", type=int, default=18443)
+    parser.add_argument("--inventory-facts", action="store_true")
     args = parser.parse_args()
-    create(args.root, args.host, args.count, args.revision, args.port)
+    create(args.root, args.host, args.count, args.revision, args.port, args.inventory_facts)
