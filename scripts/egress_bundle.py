@@ -154,7 +154,7 @@ def slot(host, alias, purpose):
 
 
 def compile_config(plan, checker):
-    fields(plan, "host generation profileRevision catalog pins apps", "address buildManifest")
+    fields(plan, "host generation profileRevision catalog pins apps", "address buildManifest inventoryFacts")
     host = plan["host"]
     generation = integer(plan["generation"])
     require(host in ROLES and set(plan["apps"]) == ACTIVE[host])
@@ -189,6 +189,9 @@ def compile_config(plan, checker):
                                   manifest=manifest, manifestDigest=digest(manifest), boundary="runtime",
                                   mode="shadow" if observe else "managed", registrations=regs))
     optional = {}
+    if "inventoryFacts" in plan:
+        require(type(plan["inventoryFacts"]) is bool)
+        optional["inventoryFacts"] = plan["inventoryFacts"]
     if "buildManifest" in plan:
         require(host == "dev")
         path = Path(plan["buildManifest"])

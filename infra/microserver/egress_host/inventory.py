@@ -6,6 +6,7 @@ import ipaddress
 
 from .common import (HEX, MAX, SOURCES, Rejected, canonical, digest, epoch, fields,
                      integer, ref, require, text, utc)
+from .observations import details, eligible, instance as project_instance
 from .registry import PUBLIC_ENDPOINT, index, pick, stamp
 
 
@@ -79,6 +80,8 @@ def projections(reg, state, app, seen, now):
         if len(matches) != 1 or seen.get("deployments") != 1:
             continue
         instance = matches[0]
+        if reg.inventory_facts and not eligible(seen, instance):
+            continue
         try:
             if row["level"] == "L3":
                 require(not os.path.lexists(reg.location(key).with_suffix(".pending")))
@@ -111,6 +114,7 @@ def snapshot(reg, state, facts, now, seq):
     require(set(sources) == set(SOURCES) and set(sources.values()) <=
             {"ok", "failed", "missing", "unsupported"})
     installations = []
+    extended = reg.inventory_facts
     for seen in facts["installations"]:
         pkg = seen["package"]
         registered = reg.packages.get(pkg)
@@ -125,9 +129,11 @@ def snapshot(reg, state, facts, now, seq):
         for instance in sorted(seen["instances"], key=lambda i: i["instanceRef"]):
             require(ref(instance["instanceRef"]) and ref(instance["serviceRef"])
                     and instance["state"] in {"running", "stopped", "unknown"})
-            entry["instances"].append(pick(instance, ("instanceRef", "serviceRef", "state")))
+            entry["instances"].append(project_instance(instance, extended, now))
         index(entry["instances"], "instanceRef")
-        if registered:
+        if extended:
+            entry["inventory"] = details(sources, entry["instances"], seen)
+        if registered and seen.get("packagePresent", True):
             entry.update(pick(registered, ("generation", "boundary", "installationRef")))
             entry["appRef"] = registered["manifest"]["appRef"]
             if (seen["version"] == registered["version"]
@@ -135,6 +141,9 @@ def snapshot(reg, state, facts, now, seq):
                 entry["manifestRevision"] = registered["manifest"]["manifestRevision"]
                 entry["manifestDigest"] = registered["manifestDigest"]
                 entry["purposes"] = projections(reg, state, registered, seen, now)
+                if extended and not (entry["inventory"]["containerCount"] and entry["inventory"]["packagePresent"]):
+                    for purpose in entry["purposes"]:
+                        purpose["binding"] = None
         installations.append(entry)
     if reg.ci:
         installations.append(dict(installationRef="dev-ci", appRef="ci", generation=reg.generation,
@@ -143,10 +152,13 @@ def snapshot(reg, state, facts, now, seq):
                                   purposes=[dict(row, binding=None) for row in reg.ci["purposes"]]))
     unowned = sorted(facts.get("unowned", []), key=lambda r: r["instanceRef"])
     for offset in range(0, len(unowned), 128):
+        rows = [project_instance(r, extended, now) for r in unowned[offset:offset + 128]]
         installations.append(dict(installationRef="scope-" + digest(reg.host)[:12] + "-unattributed-" + str(offset // 128),
                                   generation=1, appRef="host-unattributed", version=None,
-                                  boundary="protected", instances=unowned[offset:offset + 128],
+                                  boundary="protected", instances=rows,
                                   manifestRevision=0, manifestDigest=None, purposes=[]))
+        if extended:
+            installations[-1]["inventory"] = details(sources, rows)
     installations.sort(key=lambda i: i["installationRef"])
     index(installations, "installationRef")
     data = {"bootRef": ref(facts["bootRef"]), "seq": integer(seq), "observedAt": utc(now),

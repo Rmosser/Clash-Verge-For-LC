@@ -114,7 +114,9 @@ class Registry:
         self.root = directory(path)
         cfg = load(self.root / "registry.json", 8 * 1024 * 1024, private=True)
         fields(cfg, "apiVersion hostRef generation profileRevision fixture endpoints installations "
-               "channel catalog", "buildManifest")
+               "channel catalog", "buildManifest inventoryFacts")
+        self.inventory_facts = cfg.get("inventoryFacts", False)
+        require(type(self.inventory_facts) is bool)
         self.host = ref(cfg["hostRef"])
         self.generation = integer(cfg["generation"])
         self.revision = integer(cfg["profileRevision"])

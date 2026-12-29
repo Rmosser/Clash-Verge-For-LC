@@ -2,6 +2,7 @@
 import time
 
 from .actions import Executor, RELEASE
+from .observations import eligible
 from .common import HEX, digest, epoch, require, text, utc
 from .events import gather
 from .inventory import snapshot
@@ -86,6 +87,8 @@ def dispatch(reg, state, read_facts, args, client_factory=Client):
         if len(running) != 1:
             return False
         instance = running[0]
+        if reg.inventory_facts and not eligible(matching[0], instance):
+            return False
         slot = reg.slots[key][1]
         verified = (instance.get("readback", {}).get(purpose) is True and
                 (not slot["file"] or instance.get("trustedMount") is True) and

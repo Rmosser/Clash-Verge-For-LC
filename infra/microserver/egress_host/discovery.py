@@ -8,6 +8,7 @@ import re
 import subprocess
 import time
 
+from . import observations as obs
 from .common import write, HEX, SOURCES, Rejected, decode, digest, load, read, ref, require, text
 from .registry import PROXY_NAMES, variables, url_parts
 
@@ -22,7 +23,7 @@ BAD = (OSError, ValueError, KeyError, TypeError, Rejected, subprocess.Subprocess
 ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 VERSION = re.compile(r"""^version:\s*['"]?([A-Za-z0-9._+-]{1,64})['"]?\s*(?:#.*)?$""", re.M)
 ATTRS = ("Id", "State.Pid", "State.Running", "State.StartedAt", "Config.Labels", "Config.Env",
-         "Mounts", "HostConfig.NetworkMode", "Image")
+         "Mounts", "HostConfig.NetworkMode", "Image", "State.Status", "State.FinishedAt")
 FORMAT = "\t".join("{{json ." + k + "}}" for k in ATTRS)
 
 
@@ -66,10 +67,9 @@ def package_identity(folder):
     return next(iter(versions), None), digest(fingerprints)
 
 
-def deployments(base, status):
-    lines = [line.split()[0] for line in status.splitlines() if line.strip()]
-    require(lines and lines[0] == "ID" and len(set(lines)) == len(lines))
-    current = set(lines[1:])
+def deployments(base, status, prior=None):
+    current = set(obs.status_rows(status))
+    seen = set()
     result = {}
     dormant = 0
     for n, path in enumerate((base / "deploy.db").glob("??/*")):
@@ -80,11 +80,14 @@ def deployments(base, status):
         obj = decode(raw[end:])
         deploy = text(obj["deploy_id"], ID, 180)
         package = text(obj["pkg_id"], ID, 180)
-        require(deploy not in result)
+        require(deploy not in seen)
+        seen.add(deploy)
         if deploy in current:
             result[deploy] = package
         else:
             dormant += 1
+            if prior is not None:
+                prior[deploy] = package
     require(result.keys() == current)
     return result, dormant
 
@@ -126,13 +129,28 @@ def packages(reg, facts, base, call):
         if app and app.get("packageDigest") and app["artifactDigest"] == checksum:
             if not package_matches(reg, app, base / "lpks" / (package + ".lpk")):
                 checksum = None
-        result[package] = dict(package=package, version=version, artifactDigest=checksum,
+        result[package] = dict(package=package, packagePresent=True, version=version, artifactDigest=checksum,
                                deployments=0, instances=[])
-    mapping, stale = deployments(base, call(LPK, "status"))
+    status = call(LPK, "status")
+    states = obs.status_rows(status)
+    prior = {}
+    mapping, stale = deployments(base, status, prior)
     require(set(mapping.values()) <= set(result))
     facts["local"]["staleDeployments"] = stale
-    for package in mapping.values():
-        result[package]["deployments"] += 1
+    for deploy, package in sorted(mapping.items()):
+        row = result[package]
+        row["deployments"] += 1
+        if reg.inventory_facts:
+            require(row["deployments"] <= 256)
+            row.setdefault("deploymentStatus", []).append(obs.deployment(reg.host, deploy, states[deploy]))
+    if reg.inventory_facts:
+        for deploy, package in sorted(prior.items()):
+            # Never synthesize a live package or grant from dormant deployment metadata.
+            if package in result or package in reg.catalog:
+                old = result.setdefault(package, dict(package=package, version=None, artifactDigest=None,
+                                                       deployments=0, instances=[], packagePresent=False))
+                old["dormant"] = True
+        facts["prior"] = prior
     facts["installations"] = list(result.values())
     facts["sources"]["packages"] = "ok"
     return mapping, result
@@ -213,6 +231,10 @@ def engine(reg, facts, base, manifest, packages_by_id, binary, call):
                     facts["sources"]["namespaces"] = "failed"
             stats["proxyEnv"] += int(any(item.partition("=")[0] in PROXY_NAMES
                                         for item in row["Config.Env"] or ()))
+            state = "running" if row["State.Running"] else "stopped"
+            if reg.inventory_facts and row["State.Running"] and row["State.Status"] != "running":
+                # In particular, paused and restarting are not serving instances.
+                state = "unknown"
             deploy = labels.get("lzcapp.app-id")
             package = manifest.get(deploy)
             if (binary != LZC or not package or labels.get("com.docker.compose.project.working_dir")
@@ -220,7 +242,7 @@ def engine(reg, facts, base, manifest, packages_by_id, binary, call):
                 unowned += 1
                 facts["unowned"].append(dict(
                     instanceRef="ctr-" + digest([reg.host, binary, cid, row["State.StartedAt"]])[:24],
-                    serviceRef=source, state="running" if row["State.Running"] else "stopped"))
+                    serviceRef=source, state=state, **obs.container(row, source)))
                 continue
             entry = packages_by_id[package]
             service = labels.get("com.docker.compose.service") or "platform"
@@ -233,8 +255,8 @@ def engine(reg, facts, base, manifest, packages_by_id, binary, call):
                 service = "svc-" + digest([package, service])[:16]
             ident = "ctr-" + digest([reg.host, binary, cid, row["State.StartedAt"]])[:24]
             instance = dict(instanceRef=ident, serviceRef=ref(service),
-                            state="running" if row["State.Running"] else "stopped")
-            if row["State.Running"] and trusted_service and entry["deployments"] == 1 and (
+                            state=state, **obs.container(row, "platform-shell" if service == "platform-shell" else source))
+            if state == "running" and trusted_service and entry["deployments"] == 1 and (
                     app["artifactDigest"] == entry["artifactDigest"] and entry["version"] == app["version"]):
                 try:
                     ok, env, checks = validate_runtime(reg, package, service, cid, row, call)
@@ -258,7 +280,7 @@ def engine(reg, facts, base, manifest, packages_by_id, binary, call):
     stats[source] = {"total": len(ids), "unowned": unowned}
 
 
-def services(facts, call):
+def services(facts, call, reg):
     for item, command in (("systemd", "list-units"), ("timers", "list-timers")):
         try:
             for scope, extra in (("system", []), ("user", ["--user"])):
@@ -267,14 +289,23 @@ def services(facts, call):
                 lines = [r.split() for r in response.splitlines() if r.strip()]
                 facts["local"][scope + "-" + item] = len(lines)
                 if scope == "user" and item == "systemd":
-                    names = {"rainier-monitor-" + k + ".service" for k in (
-                        "api", "collector", "observer", "proxy")}
+                    names = obs.MONITOR_UNITS
+                    catalog = reg.catalog.get(obs.MONITOR, {})
+                    monitor = next((row for row in facts["installations"] if row["package"] == obs.MONITOR), None)
                     facts["local"]["unattributedMonitor"] = sum(1 for r in lines if r[0] in names)
                     for r in lines:
                         if r[0] in names:
-                            facts["unowned"].append(dict(instanceRef="unit-" + digest([facts["bootRef"], r[0]])[:24],
+                            ident = "unit-" + digest([facts["bootRef"], r[0]])[:24]
+                            require(len(r) >= 4)
+                            facts["unowned"].append(dict(instanceRef=ident, kind="host-unit",
                                                          serviceRef="host-unit",
                                                          state="running" if r[2:4] == ["active", "running"] else "unknown"))
+                            if (reg.inventory_facts and monitor is not None and catalog.get("appRef") == "rainiermonitor"
+                                    and catalog.get("boundary") == "measurement" and r[0] in catalog.get("units", [])):
+                                # A catalog hint does not authorize this unit or turn it into a container.
+                                monitor.setdefault("hostUnits", []).append(dict(
+                                    unitRef=ident, active=r[2] if r[2] in obs.ACTIVE else "unknown",
+                                    sub=r[3] if r[3] in obs.SUB else "unknown"))
             facts["sources"][item] = "ok"
         except BAD:
             facts["sources"][item] = "failed"
@@ -326,15 +357,18 @@ def collect(reg, *, call=run, base=PKGM, overlay=OVERLAY):
     manifest, installed = {}, {}
     try:
         manifest, installed = packages(reg, facts, base, call)
-        for deploy in manifest:
+        for deploy, pkg in {**facts.get("prior", {}), **manifest}.items():
             path = base / "run" / deploy / "docker-compose.yml"
-            if path.exists():
+            if os.path.lexists(path):
+                require(path.resolve(strict=True) == path)
                 facts["local"]["historicalCompose"] += 1
-                read(path, 4 * 1024 * 1024)
+                raw = read(path, 4 * 1024 * 1024)
+                if reg.inventory_facts and pkg in installed and obs.proxy_hint(raw):
+                    installed[pkg]["composeProxy"] = True
         facts["sources"]["compose"] = "ok"
     except BAD:
         pass
-    services(facts, call)
+    services(facts, call, reg)
     facts["sources"]["namespaces"] = "ok"
     for source, command in (("docker", "/usr/bin/docker"), ("docker-lzc", LZC)):
         try:
