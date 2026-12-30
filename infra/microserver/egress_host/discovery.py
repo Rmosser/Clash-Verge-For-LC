@@ -259,6 +259,8 @@ def engine(reg, facts, base, manifest, packages_by_id, binary, call):
             if state == "running" and trusted_service and entry["deployments"] == 1 and (
                     app["artifactDigest"] == entry["artifactDigest"] and entry["version"] == app["version"]):
                 try:
+                    if reg.deployment_facts:
+                        instance["deploymentState"] = obs.deployment_state(reg, app, service, row["Config.Env"])
                     ok, env, checks = validate_runtime(reg, package, service, cid, row, call)
                     # Local only. A registration-only approval cannot span a restart,
                     # image replacement or change to the owner's native environment.
@@ -328,6 +330,7 @@ def bridge_checks(reg, facts, call, overlay=OVERLAY):
         kernel = f"127.0.0.1:{upstream}"
         if '"mihomo"' not in sockets.get(kernel, ""):
             continue
+        scope = "loopback"
         if not host.is_loopback:
             bridge = sockets.get(f"{host}:{port}", "")
             if not any(tag in bridge for tag in ('"systemd-socket-', '"systemd"')):
@@ -339,7 +342,10 @@ def bridge_checks(reg, facts, call, overlay=OVERLAY):
                     not re.search(r"argv\[\]=/(usr/)?lib/systemd/systemd-socket-proxyd "
                                   r"--connections-max=\d+ " + re.escape(kernel) + r" ;", unit_exec)):
                 continue
+            scope = "user" if extra else "system"
         facts["endpointStatus"][name] = {"healthy": True}
+        if reg.deployment_facts and (not host.is_loopback or (str(host), port) == ("127.0.0.1", upstream)):
+            facts["endpointStatus"][name]["bridgeScope"] = scope
         if getattr(reg, "root", None) and os.path.lexists(reg.root / "proof.json"):
             from .proof import observed
             proof = observed(reg, name)

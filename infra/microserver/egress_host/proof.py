@@ -29,13 +29,31 @@ def echo(endpoint):
         connection.close()
 
 
+def _scope(reg, endpoint, key):
+    return digest([reg.host, reg.fingerprint, endpoint, key])
+
+
+def _stored(reg, name, key=None):
+    """Read a current proof and a comparison token. Only the former can be reported."""
+    path = reg.root / ("proof-" + ref(name) + ".json")
+    endpoint = reg.endpoints[name]
+    if not os.path.lexists(path):
+        return None, None
+    data = load(path, 4096, private=True)
+    if endpoint["identity"] == "dynamic":
+        if key is None:
+            key = text(load(reg.root / "proof.json", 4096, private=True)["keyHex"], HEX)
+        if data.get("scope") != _scope(reg, endpoint, key):
+            return None, None
+        if data["source"] is None:
+            return None, text(data["lastRef"], r"ip-[0-9a-f]{32}")
+    if data["source"] == digest(endpoint):
+        return data["exit"], text(data["exit"]["exitRef"], r"ip-[0-9a-f]{32}")
+    return None, None
+
+
 def observed(reg, endpoint):
-    path = reg.root / ("proof-" + ref(endpoint) + ".json")
-    if os.path.lexists(path):
-        data = load(path, 4096, private=True)
-        if data["source"] == digest(reg.endpoints[endpoint]):
-            return data["exit"]
-    return None
+    return _stored(reg, endpoint)[0]
 
 
 def fixed_match(facts, endpoint, observed_ip):
@@ -64,14 +82,21 @@ def probe(reg, name, facts, *, measure=echo):
         require(reg.host == "host-space" and endpoint["profileRef"] == "ai-fixed")
     else:
         require(expected is None)
-    previous = observed(reg, name) or {}
+    _, previous = _stored(reg, name, key)
     path = reg.root / ("proof-" + name + ".json")
-    # If measurement fails, do not retain a still-valid earlier match.
-    write(path, {"source": None})
+    # Invalidate before I/O, including for older readers. A failed dynamic probe
+    # retains only the scoped comparison token, never the prior success or TTL.
+    saved = {"source": digest(endpoint)}
+    pending = {"source": None}
+    if endpoint["identity"] == "dynamic":
+        saved["scope"] = _scope(reg, endpoint, key)
+        if previous:
+            pending.update(scope=saved["scope"], lastRef=previous)
+    write(path, pending)
     ip = measure(endpoint)
-    result = exit_proof(key, ip, int(time.time()), previous=previous.get("exitRef"))
+    result = exit_proof(key, ip, int(time.time()), previous=previous)
     if endpoint["identity"] == "fixed":
         result["identityStatus"] = "match" if fixed_match(facts, endpoint, ip) else "mismatch"
     require(result["family"] in endpoint["families"])
-    write(path, {"source": digest(endpoint), "exit": result})
+    write(path, dict(saved, exit=result))
     return {"endpointRef": name, "identityStatus": result["identityStatus"], "family": result["family"]}

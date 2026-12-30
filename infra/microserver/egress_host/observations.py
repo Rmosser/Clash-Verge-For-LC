@@ -115,3 +115,80 @@ def details(sources, instances, seen=None):
         elif seen.get("dormant"):
             info["history"] = "deployed"
     return info
+
+
+# Local allowlist, never assembled from incoming names. Deployment configuration
+# only: it neither proves what the process consumed nor grants a route.
+_DECLARATIONS = {
+    ("discordmemo", "server", "media.read"): ("DISCORDMEMO_DISCORD_PROXY_URL",),
+    ("discordmemo", "server", "google.drive"): ("DISCORDMEMO_GOOGLE_PROXY_URL",),
+    ("stackmemo", "server", "google.drive"): ("STACKMEMO_GOOGLE_PROXY_URL",),
+    ("subhub", "web", "subscription.pull"): ("HTTPS_PROXY",),
+    ("substack2notion", "web", "sync.default"): ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"),
+}
+_STATES = {"missing", "empty", "configured", "unrecognized", "unknown"}
+
+
+def _settings(app):
+    from .native import PACKAGES
+    alias = app["manifest"]["appRef"]
+    if PACKAGES.get(alias) != app["package"] or not app.get("packageDigest") or app["boundary"] != "runtime":
+        return
+    for p in app["manifest"]["purposes"]:
+        service, purpose = p["serviceRef"], p["purposeRef"]
+        names = _DECLARATIONS.get((alias, service, purpose))
+        if names and p["adapter"] == "deploy-env" and p["level"] == "L2" and p["boundary"] == "runtime":
+            yield service, purpose, names
+
+
+def _classify(names, env, expected):
+    if not isinstance(env, list):
+        return "unknown"
+    values = {}
+    for item in env:
+        if not isinstance(item, str):
+            return "unknown"
+        key, sep, value = item.partition("=")
+        if key in names:
+            if not sep or key in values:
+                return "unknown"
+            values[key] = value
+    if not values:
+        return "missing"
+    if len(values) != len(names):
+        return "unknown"
+    if not any(values.values()):
+        return "empty"
+    if not all(values.values()):
+        return "unknown"
+    if not expected or any(v != expected for v in values.values()):
+        return "unrecognized"
+    return "configured"
+
+
+def deployment_state(reg, app, service, env):
+    result = {}
+    for allowed, purpose, names in _settings(app):
+        if service != allowed:
+            continue
+        slot = reg.slots.get((app["installationRef"], service, purpose))
+        expected = None
+        if slot and set(slot[1]["variables"]) == set(names):
+            expected = reg.profiles[slot[1]["profileRef"]]["url"]
+        result[purpose] = _classify(names, env, expected)
+    return result
+
+
+def deployment_facts(app, seen):
+    if seen["deployments"] != 1:
+        return []
+    result = []
+    for service, purpose, _ in _settings(app):
+        active = [i for i in seen["instances"] if i["serviceRef"] == service and i["state"] == "running"]
+        if len(active) != 1 or not eligible(seen, active[0]) or active[0]["kind"] != "docker-lzc":
+            continue
+        row = active[0]
+        state = row.get("deploymentState", {}).get(purpose, "unknown")
+        require(state in _STATES)
+        result.append(dict(serviceRef=service, purposeRef=purpose, instanceRef=row["instanceRef"], state=state))
+    return sorted(result, key=lambda r: (r["serviceRef"], r["purposeRef"]))
