@@ -14,11 +14,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import egress_bundle
 import egress_fixture
 import egress_install
-from egress_host import authority, listeners, mounts, native, observations, provision
+from egress_host import authority, listeners, mounts, native, observations, proof, provision
 from egress_host.actions import Executor
 from egress_host.agent import observe
 from egress_host.common import (MAX, Rejected, canonical, decode, digest, load, read, utc, write)
-from egress_host.discovery import deployments, package_matches, services, mounts as trusted
+from egress_host.discovery import bridge_checks, deployments, package_matches, services, mounts as trusted
 from egress_host.events import gather
 from egress_host.inventory import snapshot, exit_proof
 from egress_host.journal import Journal, exclusive
@@ -164,6 +164,126 @@ class Host(unittest.TestCase):
         self.assertEqual(self.facts["unowned"][0]["kind"], "host-unit")
         self.assertNotIn("opaque", str(view))
 
+    def test_c31_deploy_state_strict_opt_in(self):
+        config = load(self.root / "registry.json")
+        for changes in ({"deploymentFacts": True}, {"inventoryFacts": True, "deploymentFacts": 1}):
+            write(self.root / "registry.json", dict(config, **changes))
+            with self.assertRaises(Rejected):
+                Registry(self.root)
+        self.assertFalse(self.reg.deployment_facts)
+
+    def test_c31_deploy_state_never_exports_env(self):
+        self.extended()
+        self.reg.deployment_facts = True
+        seen = self.facts["installations"][1]
+        app = self.reg.packages.pop(seen["package"])
+        app["package"] = seen["package"] = native.PACKAGES["stackmemo"]
+        app["packageDigest"] = "1" * 64
+        self.reg.packages[app["package"]] = app
+        k = "STACKMEMO_GOOGLE_PROXY_URL"
+        self.reg.slots[MEMO][1]["variables"] = [k]
+        expected = self.reg.profiles["shared-rules"]["url"]
+        instance = seen["instances"][0]
+        instance["environment"] = {k: "endpoint-default"}
+        for env, want in ((None, "unknown"), ([], "missing"), ([k], "unknown"),
+                          ([k + "="], "empty"), ([k + "=private-value"], "unrecognized"),
+                          ([k + "=", k + "="], "unknown"), ([k + "=" + expected], "configured")):
+            instance["deploymentState"] = observations.deployment_state(self.reg, app, "server", env)
+            before = self.view()
+            memo = before["installations"][1]
+            self.assertNotIn(k, str(before))
+            self.assertNotIn("private-value", str(before))
+            self.assertNotIn(expected, str(before))
+            self.assertEqual(memo["inventory"].pop("deploymentFacts"), [dict(
+                serviceRef="server", purposeRef="google.drive", instanceRef=instance["instanceRef"], state=want)])
+            self.reg.deployment_facts = False
+            old = self.view()
+            self.assertNotEqual(before.pop("inventoryDigest"), old.pop("inventoryDigest"))
+            self.assertEqual(before, old)
+            self.reg.deployment_facts = True
+
+        def omitted():
+            self.assertNotIn("deploymentFacts", self.view()["installations"][1]["inventory"])
+        self.facts["sources"]["bridges"] = "failed"
+        omitted()
+        self.facts["sources"]["bridges"] = "ok"
+        seen["instances"].append(dict(instance, instanceRef="second"))
+        omitted()
+        seen["instances"].pop()
+        instance["state"] = "stopped"
+        omitted()
+        instance["state"] = "running"
+        seen["deploymentStatus"][0]["rawStatus"] = "PAUSED"
+        omitted()
+        seen["deploymentStatus"][0]["rawStatus"] = "RUNNING"
+        app.pop("packageDigest")
+        omitted()
+        app["packageDigest"] = "1" * 64
+        seen["artifactDigest"] = "2" * 64
+        omitted()
+
+    def test_c31_shadow_discord_missing_is_not_a_binding(self):
+        self.extended()
+        self.reg.deployment_facts = True
+        seen = self.facts["installations"][1]
+        app = self.reg.packages.pop(seen["package"])
+        app["package"] = seen["package"] = native.PACKAGES["discordmemo"]
+        app.update(packageDigest="1" * 64, mode="shadow", registrations=[])
+        app["manifest"]["appRef"] = "discordmemo"
+        app["manifestDigest"] = digest(app["manifest"])
+        del self.reg.slots[MEMO]
+        self.reg.packages[app["package"]] = app
+        for env, state in (([], "missing"), (["DISCORDMEMO_GOOGLE_PROXY_URL="], "empty"),
+                           (["DISCORDMEMO_GOOGLE_PROXY_URL=private-value"], "unrecognized")):
+            row = seen["instances"][0]
+            row["deploymentState"] = observations.deployment_state(self.reg, app, "server", env)
+            view = self.view()["installations"][1]
+            self.assertEqual(view["inventory"]["deploymentFacts"][0]["state"], state)
+            self.assertIsNone(view["purposes"][0]["binding"])
+            self.assertNotIn("private-value", str(view))
+
+    def test_c31_scope_verified_source_and_opt_in(self):
+        self.extended()
+        overlay = self.folder / "overlay.json"
+        pin = {"port": 7897}
+        write(overlay, {"lzc-pinned-listeners": [pin]})
+        self.reg.deployment_facts = True
+        self.reg.endpoints["endpoint-default"].update(url="http://172.18.0.1:17890", upstreamPort=7890)
+        self.reg.endpoints["endpoint-fast"].update(url="http://172.18.0.1:17897", upstreamPort=7897,
+                                                   pinDigest=digest(pin))
+        self.reg.endpoints["endpoint-other"].update(url="http://127.0.0.1:7890", upstreamPort=7890,
+                                                    identity="shared")
+        self.facts["endpointStatus"].clear()
+
+        def system(*argv):
+            if argv[0].endswith("/ss"):
+                return "\n".join(f'LISTEN 0 5 {ip} *:* ("{name}")' for ip, name in (
+                    ("127.0.0.1:7890", "mihomo"), ("127.0.0.1:7897", "mihomo"),
+                    ("172.18.0.1:17897", "systemd"), ("172.18.0.1:17890", "systemd")))
+            port = 7897 if "--user" in argv else 7890
+            if "Listen" in argv:
+                return f"172.18.0.1:{port + 10000} (Stream)"
+            return f"argv[]=/lib/systemd/systemd-socket-proxyd --connections-max=22 127.0.0.1:{port} ;"
+
+        bridge_checks(self.reg, self.facts, system, overlay)
+        ready = self.view()
+        self.assertEqual([r["bridgeScope"] for r in ready["endpoints"]], ["system", "user", "loopback"])
+        self.reg.deployment_facts = False
+        before = self.view()
+        self.assertTrue(all("bridgeScope" not in r for r in before["endpoints"]))
+        for key in ("inventoryDigest", "capabilityDigest"):
+            self.assertNotEqual(before[key], ready[key])
+        self.reg.deployment_facts = True
+        self.facts["endpointStatus"]["endpoint-default"]["healthy"] = False
+        self.assertNotIn("bridgeScope", self.view()["endpoints"][0])
+        self.facts["sources"]["timers"] = "missing"
+        self.assertTrue(all("bridgeScope" not in r for r in self.view()["endpoints"]))
+        self.facts["sources"]["timers"] = "ok"
+        with patch("egress_host.inventory.MAX", 2048):
+            degraded = self.view()
+        self.assertFalse(degraded["complete"])
+        self.assertTrue(all("bridgeScope" not in r for r in degraded["endpoints"]))
+
     def test_c01_deploy_db_not_package_suffix(self):
         base = self.folder / "deploy.db" / "00"
         base.mkdir(parents=True)
@@ -233,6 +353,97 @@ class Host(unittest.TestCase):
         self.assertNotIn("exit", self.view()["endpoints"][-1])
         with self.assertRaises(Rejected):
             exit_proof("0" * 64, "127.0.0.1", self.now)
+
+    def probe_registry(self):
+        reg = Registry(self.root)
+        reg.fixture = False
+        reg.endpoints["endpoint-fast"]["identity"] = "dynamic"
+        return reg
+
+    def test_c04_drift_survives_failed_probes_and_restart(self):
+        name = "endpoint-fast"
+        path = self.root / "proof-endpoint-fast.json"
+        write(self.root / "proof.json", dict(keyHex="a" * 64, expected={}))
+        reg = self.probe_registry()
+
+        def sample(addr):
+            return proof.probe(reg, name, self.facts, measure=lambda _: addr)["identityStatus"]
+
+        def timeout(_):
+            self.assertIsNone(proof.observed(reg, name))
+            raise TimeoutError
+
+        with patch.object(proof.time, "time", return_value=self.now - 640):
+            self.assertEqual(sample("1.1.1.1"), "observed")
+        first = proof.observed(reg, name)
+        self.assertEqual(first["identityStatus"], "observed")
+        self.assertNotIn("scope", first)
+        self.assertNotIn("lastRef", first)
+        for _ in range(2):
+            with self.assertRaises(TimeoutError):
+                proof.probe(reg, name, self.facts, measure=timeout)
+            reg = self.probe_registry()
+            self.assertIsNone(proof.observed(reg, name))
+            invalid = load(path, private=True)
+            self.assertIsNone(invalid["source"])  # old readers also see no current exit
+            self.assertNotIn("exit", invalid)
+            self.assertNotIn("1.1.1.1", str(invalid))
+            self.assertNotIn("a" * 64, str(invalid))
+        self.assertEqual(sample("1.0.0.1"), "drift")
+        self.assertEqual(proof.observed(reg, name)["identityStatus"], "drift")
+        self.assertEqual(sample("1.0.0.1"), "observed")
+        self.assertEqual(sample("1.1.1.1"), "drift")
+        with self.assertRaises(Rejected):
+            sample("127.0.0.1")
+        self.assertIsNone(proof.observed(reg, name))
+        self.assertEqual(sample("1.1.1.1"), "observed")
+
+    def test_c04_dynamic_history_is_private_to_one_scope(self):
+        name = "endpoint-fast"
+        secret = self.root / "proof.json"
+        path = self.root / "proof-endpoint-fast.json"
+        for failed in (False, True):
+            for change in ("key", "host", "registration", "endpoint", "legacy"):
+                with self.subTest(failed=failed, change=change):
+                    reg = self.probe_registry()
+                    write(secret, dict(keyHex="a" * 64, expected={}))
+                    write(path, {"source": None})
+                    proof.probe(reg, name, self.facts, measure=lambda _: "1.1.1.1")
+                    previous = proof.observed(reg, name)
+                    if failed:
+                        with self.assertRaises(Rejected):
+                            proof.probe(reg, name, self.facts, measure=lambda _: "127.0.0.1")
+                    if change == "key":
+                        write(secret, dict(keyHex="b" * 64, expected={}))
+                    elif change == "host":
+                        reg.host = "host-b"
+                    elif change == "registration":
+                        reg.fingerprint = "f" * 64
+                    elif change == "endpoint":
+                        reg.endpoints[name]["pinDigest"] = "b" * 64
+                    else:
+                        old = {"source": digest(reg.endpoints[name]), "exit": previous}
+                        write(path, {"source": None} if failed else old)
+                    self.assertIsNone(proof.observed(reg, name))
+                    result = proof.probe(reg, name, self.facts, measure=lambda _: "1.0.0.1")
+                    self.assertEqual(result["identityStatus"], "observed")
+
+    def test_c04_fixed_failure_cannot_reuse_match(self):
+        reg = self.probe_registry()
+        reg.host = "host-space"
+        name = "endpoint-other"
+        reg.endpoints[name]["protected"] = False
+        write(self.root / "proof.json", dict(keyHex="a" * 64, expected={}))
+        with patch.object(proof, "fixed_match", side_effect=[True, TimeoutError, False]):
+            def probe():
+                return proof.probe(reg, name, self.facts, measure=lambda _: "1.1.1.1")
+
+            self.assertEqual(probe()["identityStatus"], "match")
+            with self.assertRaises(TimeoutError):
+                probe()
+            self.assertIsNone(proof.observed(reg, name))
+            self.assertEqual(load(self.root / "proof-endpoint-other.json"), {"source": None})
+            self.assertEqual(probe()["identityStatus"], "mismatch")
 
     def test_c05_c07_no_shared_mutation_cycle(self):
         self.reg.endpoints["endpoint-fast"]["dependencies"] = ["endpoint-default"]

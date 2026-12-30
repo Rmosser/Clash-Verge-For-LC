@@ -6,7 +6,7 @@ import ipaddress
 
 from .common import (HEX, MAX, SOURCES, Rejected, canonical, digest, epoch, fields,
                      integer, ref, require, text, utc)
-from .observations import details, eligible, instance as project_instance
+from .observations import deployment_facts, details, eligible, instance as project_instance
 from .registry import PUBLIC_ENDPOINT, index, pick, stamp
 
 
@@ -45,6 +45,10 @@ def endpoint_list(reg, facts, now):
             row["healthy"] = False
         if entry["identity"] == "unknown":
             row["healthy"] = False
+        if (reg.deployment_facts and row["healthy"] and "bridgeScope" in obs
+                and all(v == "ok" for v in facts["sources"].values())):
+            require(obs["bridgeScope"] in {"system", "user", "loopback"})
+            row["bridgeScope"] = obs["bridgeScope"]
         rows.append(row)
     return rows
 
@@ -141,6 +145,10 @@ def snapshot(reg, state, facts, now, seq):
                 entry["manifestRevision"] = registered["manifest"]["manifestRevision"]
                 entry["manifestDigest"] = registered["manifestDigest"]
                 entry["purposes"] = projections(reg, state, registered, seen, now)
+                if reg.deployment_facts and all(v == "ok" for v in sources.values()):
+                    facts_for_service = deployment_facts(registered, seen)
+                    if facts_for_service:
+                        entry["inventory"]["deploymentFacts"] = facts_for_service
                 if extended and not (entry["inventory"]["containerCount"] and entry["inventory"]["packagePresent"]):
                     for purpose in entry["purposes"]:
                         purpose["binding"] = None
@@ -169,4 +177,6 @@ def snapshot(reg, state, facts, now, seq):
             or len(canonical(data)) > MAX - 2048):
         sources["packages"] = "failed"
         data.update(complete=False, installations=[])
+        for endpoint in data["endpoints"]:
+            endpoint.pop("bridgeScope", None)
     return digests(data)
