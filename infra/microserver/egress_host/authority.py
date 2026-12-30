@@ -1,10 +1,12 @@
 """Private host provisioning only. Never imported from the signed request/response path."""
 import base64
 import contextlib
+import errno
 import re
 import fcntl
 import hashlib
 import os
+import stat
 from pathlib import Path
 import subprocess
 
@@ -14,6 +16,8 @@ from .wire import OPS
 
 FIXED = Path("/root/.config/lzc-egress")
 KEYS = Path("/root/.ssh/authorized_keys")
+PRIMARY = ".ssh/authorized_keys"
+DEFAULT = PRIMARY + " .ssh/authorized_keys2"
 COMMAND = ('test -z "${SSH_ORIGINAL_COMMAND+x}" && test -z "${SSH_TTY+x}" && '
            'exec /usr/bin/env -i PATH=/usr/bin:/bin:/lzcsys/bin SSH_CONNECTION="$SSH_CONNECTION" '
            '/usr/bin/python3 -I -B /root/.config/lzc-egress/bin/egress-host.py relay')
@@ -63,9 +67,38 @@ def effective(raw):
     require(settings.get("permituserenvironment") == ["no"] and
             settings.get("forcecommand") == ["none"] and
             settings.get("authorizedkeyscommand") == ["none"] and
-            settings.get("authorizedkeysfile") == [".ssh/authorized_keys"] and
+            settings.get("authorizedkeysfile") in ([PRIMARY], [DEFAULT]) and
             set(" ".join(settings.get("acceptenv", [])).split()) <= {"LANG", "LC_*", "COLORTERM", "NO_COLOR"},
             "AUTH_SCOPE")
+
+    return settings["authorizedkeysfile"][0]
+
+
+def key_layout(paths):
+    """The default second lookup must introduce no additional key source."""
+    require(paths in (PRIMARY, DEFAULT), "AUTH_SCOPE")
+    ssh = KEYS.parent
+    parents = (ssh.parent, ssh) if paths == DEFAULT else (ssh,)
+
+    def identities():
+        result = []
+        for folder in parents:
+            info = directory(folder).lstat()
+            require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700,
+                    "AUTH_SCOPE")
+            result.append((info.st_dev, info.st_ino))
+        return result
+
+    before = identities()
+    if paths == DEFAULT:
+        try:
+            (ssh / "authorized_keys2").lstat()
+        except OSError as exc:
+            require(exc.errno == errno.ENOENT, "AUTH_SCOPE")
+        else:
+            require(False, "AUTH_SCOPE")
+    require(before == identities(), "EXTERNAL_DRIFT")
+    return paths, before
 
 
 def network_check(config):
@@ -84,11 +117,12 @@ def network_check(config):
         tokens.add(raw)
     require(tokens)
     args = f"user=root,addr={peer},host={peer},laddr={address},lport=22"
-    effective(subprocess.check_output(["/usr/sbin/sshd", "-T", "-C", args],
-                                      timeout=5, text=True, stderr=subprocess.DEVNULL))
+    raw = subprocess.check_output(["/usr/sbin/sshd", "-T", "-C", args],
+                                  timeout=5, text=True, stderr=subprocess.DEVNULL)
+    return key_layout(effective(raw))
 
 
-def _change(root, path, line, adding):
+def _change(root, path, line, adding, *, recheck=None):
     """Retain later admin edits. Refuse ambiguous duplicate keys and file replacement."""
     directory(path.parent)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -114,9 +148,15 @@ def _change(root, path, line, adding):
             require(read(backup, 262144, private=True) == old)
         else:
             write(backup, old, create=True)
+        if adding and path == KEYS:
+            require(recheck is not None, "AUTH_SCOPE")
+        if recheck:
+            recheck()
         require(os.path.samestat(info, path.lstat()) and read(path, 262144, private=True) == old,
                 "EXTERNAL_DRIFT")
         write(path, new)
+        if recheck:
+            recheck()
         require(read(path, 262144, private=True) == new, "RECOVERY_REQUIRED")
 
 
@@ -132,15 +172,21 @@ def authorization_lock(root):
         os.close(fd)
 
 
-def enable(root, key, config):
+def enable(root, key, config, scopes):
     require(root == FIXED and os.geteuid() == 0)
-    network_check(config)
-    directory(root)
+    initial = network_check(config)
+
+    def recheck():
+        require(network_check(config) == initial, "EXTERNAL_DRIFT")
+
     line = restricted(config["peer"], key)
-    require(not os.path.lexists(root / "relay.json"))
-    _change(root, KEYS, line, True)
-    # Capability remains unusable until both the fixed restriction and the grant are durable.
-    write(root / "relay.json", config, create=True)
+    with authorization_lock(root):
+        require(not os.path.lexists(root / "relay.json"))
+        recheck()
+        write(root / "dev-scopes.json", scopes, create=True)
+        _change(root, KEYS, line, True, recheck=recheck)
+        # Never publish the grant if the effective policy or parent identity changed.
+        write(root / "relay.json", config, create=True)
 
 
 def revoke(root):

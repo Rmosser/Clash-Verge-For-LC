@@ -3,7 +3,7 @@ import os
 import secrets
 import sys
 
-from .authority import FIXED, dedicated_key, enable, public_key, authorization_lock
+from .authority import FIXED, dedicated_key, enable, public_key
 from .common import (HEX, VERSION, decode, fields, index, integer, load,
                      ref, require, text, write)
 from .registry import pick
@@ -132,7 +132,5 @@ def administer(reg, action):
     require({g["keyHex"] for g in config["grants"].values()}.isdisjoint(
         g["keyHex"] for g in grants(reg)["grants"]))
     key = public_key(data["devKey"])
-    with authorization_lock(reg.root):
-        write(reg.root / "dev-scopes.json", dev_public(data["registry"]), create=True)
-        enable(reg.root, key, config)
+    enable(reg.root, key, config, dev_public(data["registry"]))
     return {"enabled": True}
