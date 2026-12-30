@@ -31,6 +31,179 @@ KEY = ("app-learning", "worker", "video.download")
 MEMO = ("app-memo", "server", "google.drive")
 
 
+class RelayDefaults(unittest.TestCase):
+    single = ("permituserenvironment no\nforcecommand none\nauthorizedkeyscommand none\n"
+              "authorizedkeysfile .ssh/authorized_keys\nacceptenv LANG LC_*\n")
+    default = single.replace(".ssh/authorized_keys", ".ssh/authorized_keys .ssh/authorized_keys2")
+
+    def setUp(self):
+        import base64
+        from types import SimpleNamespace
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.root = self.home / "controller"
+        self.ssh = self.home / ".ssh"
+        self.root.mkdir(mode=0o700)
+        self.ssh.mkdir(mode=0o700)
+        self.key = self.ssh / "authorized_keys"
+        self.second = self.ssh / "authorized_keys2"
+        write(self.key, b"# operator\n")
+        self.public = base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + b"x" * 32).decode()
+        self.config = dict(peer="10.10.1.2", address="10.10.1.3", hostRef="host-dev",
+                           generation=1, grants={"mock": dict(scope="observer", keyHex="a" * 64)})
+
+        # Model UID 0 only inside authority. All reads, writes, locks, identity
+        # comparisons and parent checks run against the real private test tree.
+        def root_stat(fd):
+            row = list(os.fstat(fd))
+            row[4] = 0
+            return os.stat_result(row)
+
+        guest = SimpleNamespace(**{**vars(os), "geteuid": lambda: 0, "fstat": root_stat})
+        scope = patch.multiple(authority, FIXED=self.root, KEYS=self.key, os=guest)
+        scope.start()
+        self.addCleanup(scope.stop)
+
+    def enable(self):
+        authority.enable(self.root, self.public, self.config, {"items": []})
+
+    def test_default_policy_exact(self):
+        for option in ("", ".ssh/authorized_keys2 .ssh/authorized_keys", ".ssh/authorized_keys2",
+                       authority.DEFAULT + " another", "none", authority.PRIMARY + " " + authority.PRIMARY):
+            with self.subTest(option=option), self.assertRaises(Rejected):
+                authority.effective(self.default.replace(authority.DEFAULT, option))
+        for extra in ("acceptenv SSH_ORIGINAL_COMMAND", "authorizedkeysfile .ssh/authorized_keys",
+                      "forcecommand none", "authorizedkeyscommand none"):
+            with self.subTest(extra=extra), self.assertRaises(Rejected):
+                authority.effective(self.default + extra + "\n")
+
+    def test_administer_default_preserves_scope_and_export(self):
+        import io
+        from types import SimpleNamespace
+        reg = SimpleNamespace(root=self.root, fixture=False, host="host-space", channel={"type": "web"})
+        base = dict(hostRef="host-dev", generation=1)
+        grants = dict(apiVersion=provision.VERSION, grants=[
+            dict(base, keyRef="k-one", scope="observer", sources=["app"], keyHex="1" * 64),
+            dict(base, keyRef="k-two", scope="executor", keyHex="2" * 64),
+            dict(base, keyRef="k-three", scope="owner", keyHex="3" * 64, owner="native",
+                 installationRef="dev-lcbackup", installationGeneration=1, serviceRef="agent",
+                 purposeRef="cloud.google", registrationOnly=True)])
+        payload = canonical(dict(peer=self.config["peer"], address=self.config["address"],
+                                 devKey=self.public, registry=grants))
+        with patch.multiple(provision, os=authority.os, FIXED=self.root), \
+                patch.object(subprocess, "check_output", return_value=self.default), \
+                patch.object(provision, "grants", return_value={"grants": []}), \
+                patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(payload))):
+            self.assertEqual(provision.administer(reg, "relay-enable"), {"enabled": True})
+            self.assertEqual(provision.export_dev(self.root), grants)
+            self.assertNotIn(b"keyHex", (self.root / "dev-scopes.json").read_bytes())
+        with authority.authorization_lock(self.root):
+            authority.revoke(self.root)
+        self.assertEqual(self.key.read_bytes(), b"# operator\n")
+
+    def test_single_and_default_revoke_exact_line(self):
+        for policy in (self.single, self.default):
+            with self.subTest(policy=policy), patch.object(subprocess, "check_output", return_value=policy):
+                self.enable()
+                self.assertEqual(load(self.root / "relay.json"), self.config)
+                line = authority.restricted(self.config["peer"], self.public)
+                self.assertEqual(self.key.read_bytes(), b"# operator\n" + line)
+                with self.key.open("ab") as f:
+                    f.write(b"# later\n")
+                # Drift cannot block the emergency revocation path.
+                self.second.touch()
+                with authority.authorization_lock(self.root):
+                    authority.revoke(self.root)
+                self.assertEqual(self.key.read_bytes(), b"# operator\n# later\n")
+                self.assertFalse((self.root / "relay.json").exists())
+                self.second.unlink()
+                for item in self.root.iterdir():
+                    item.unlink()
+                write(self.key, b"# operator\n")
+
+    def must_stop_early(self):
+        with patch.object(subprocess, "check_output", return_value=self.default), self.assertRaises(Rejected):
+            self.enable()
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(self.key.read_bytes(), b"# operator\n")
+
+    def test_default_rejects_every_second_source(self):
+        self.second.touch()
+        self.must_stop_early()
+        self.second.unlink()
+        self.second.symlink_to("absent")
+        self.must_stop_early()
+        self.second.unlink()
+        self.second.symlink_to(self.key)
+        self.must_stop_early()
+        self.second.unlink()
+        self.second.mkdir()
+        self.must_stop_early()
+
+    def test_secondary_lookup_accepts_only_enoent(self):
+        original = Path.lstat
+
+        def deny(path):
+            if path == self.second:
+                raise PermissionError(13, "denied")
+            return original(path)
+
+        with patch.object(Path, "lstat", deny):
+            self.must_stop_early()
+
+    def test_untrusted_parent(self):
+        for folder in (self.home, self.ssh):
+            folder.chmod(0o750)
+            self.must_stop_early()
+            folder.chmod(0o700)
+        saved = self.home / "saved"
+        self.ssh.rename(saved)
+        self.ssh.symlink_to(saved, target_is_directory=True)
+        self.must_stop_early()
+
+    def test_directory_replaced_between_policy_reads(self):
+        def answers():
+            yield self.default
+            self.ssh.rename(self.home / "prior")
+            self.ssh.mkdir(mode=0o700)
+            write(self.key, b"# operator\n")
+            yield self.default
+
+        with patch.object(subprocess, "check_output", side_effect=answers()), self.assertRaises(Rejected):
+            self.enable()
+        self.assertFalse((self.root / "dev-scopes.json").exists())
+        self.assertEqual(self.key.read_bytes(), b"# operator\n")
+
+    def test_secondary_appears_before_or_after_write(self):
+        for after in (False, True):
+            def answers():
+                for _ in range(3 if after else 2):
+                    yield self.default
+                self.second.touch()
+                yield self.default
+
+            with self.subTest(after=after), patch.object(subprocess, "check_output", side_effect=answers()), \
+                    self.assertRaises(Rejected):
+                self.enable()
+            self.assertFalse((self.root / "relay.json").exists())
+            self.assertEqual(b"net003-dev-relay" in self.key.read_bytes(), after)
+            if after:
+                with authority.authorization_lock(self.root):
+                    authority.revoke(self.root)
+            self.assertEqual(self.key.read_bytes(), b"# operator\n")
+            self.second.unlink()
+            for item in self.root.iterdir():
+                item.unlink()
+
+    def test_policy_changed_before_grant(self):
+        with patch.object(subprocess, "check_output", side_effect=[self.default, self.single]), \
+                self.assertRaises(Rejected):
+            self.enable()
+        self.assertFalse((self.root / "dev-scopes.json").exists())
+        self.assertEqual(self.key.read_bytes(), b"# operator\n")
+
+
 class Host(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

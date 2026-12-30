@@ -81,7 +81,7 @@ except Exception:
 """
 
 
-def drill(root):
+def drill(root, dual):
     user = text(getpass.getuser(), r"[A-Za-z_][A-Za-z0-9_-]*")
     sshd = shutil.which("sshd")
     require(sshd and os.geteuid() != 0)
@@ -95,7 +95,10 @@ def drill(root):
     public = (root / "client.pub").read_text().split()[1]
     helper = root / "helper.py"
     write(helper, HELPER.replace("SYS_PATH", repr(sys.path[0])).replace("ROOT_PATH", repr(str(root))).encode())
-    keys = root / "authorized_keys"
+    ssh = root / ".ssh"
+    ssh.mkdir(mode=0o700)
+    keys = ssh / "authorized_keys"
+    paths = f"{keys} {ssh}/authorized_keys2" if dual else str(keys)
     write(keys, b"# prior operator line\n")
     local = authority.COMMAND.replace(
         "/usr/bin/python3 -I -B /root/.config/lzc-egress/bin/egress-host.py relay",
@@ -114,7 +117,7 @@ ListenAddress 127.0.0.1
 AddressFamily inet
 HostKey {root}/server
 PidFile {root}/pid
-AuthorizedKeysFile {keys}
+AuthorizedKeysFile {paths}
 AuthenticationMethods publickey
 AllowUsers {user}
 PasswordAuthentication no
@@ -127,7 +130,18 @@ StrictModes no
 LogLevel ERROR
 LoginGraceTime 8
 """.encode())
+    if dual:
+        # Query defaults without serving them. The actual drill must never look
+        # up keys in the operator's home. Both paths below point to the fixture.
+        default = root / "defaults"
+        write(default, conf.read_text().replace(f"AuthorizedKeysFile {paths}\n", "").encode())
+        out = subprocess.check_output([sshd, "-T", "-f", str(default)], text=True, timeout=5)
+        with patch.object(authority, "KEYS", keys):
+            policy = authority.effective(out)
+            require(policy == authority.DEFAULT)
+            authority.key_layout(policy)
     effective = subprocess.check_output([sshd, "-T", "-f", str(conf)], text=True, timeout=5)
+    require(f"authorizedkeysfile {paths}" in effective.splitlines())
     require(f"listenaddress 127.0.0.1:{port}" in effective and "permitrootlogin no" in effective
             and "authenticationmethods publickey" in effective)
     proxy = root / "pair.py"
@@ -176,7 +190,8 @@ LoginGraceTime 8
     authority._change(root, keys, line, False)
     require(keys.read_bytes() == b"# prior operator line\n# concurrent operator line\n")
     require(request(frame()).returncode == 255)
-    print("PASS loopback effective config, pin, signed-only, replay, env, no command, no PTY, "
+    mode = "default pair" if dual else "primary"
+    print(f"PASS loopback {mode}, effective config, pin, signed-only, replay, env, no command, no PTY, "
           "no forwarding, concurrency, pending-session revocation, retained concurrent line")
 
 
@@ -185,5 +200,6 @@ if __name__ == "__main__":
     parser.add_argument("--scratch", type=Path, required=True)
     options = parser.parse_args()
     os.umask(0o077)
-    with tempfile.TemporaryDirectory(dir=directory(options.scratch)) as folder:
-        drill(Path(folder))
+    for dual in (False, True):
+        with tempfile.TemporaryDirectory(dir=directory(options.scratch)) as folder:
+            drill(Path(folder), dual)
